@@ -2,7 +2,7 @@
 //! the build is `larp_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
@@ -1698,7 +1698,159 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
     };
     let _ = VIEWPORTS.set((viewports, base, tls_index));
     larp_hle::dlssfg::set_camera_source(camera);
+    // The game camera's owner is learnt in `perspective`: it is placed for
+    // either.
+    if larp_hle::vr::fov::wanted() || larp_hle::vr::sixdof::wanted() {
+        perspective_hook(blake3_hex, base);
+    }
+    if larp_hle::vr::sixdof::wanted() {
+        camera_apply_hook(blake3_hex, base);
+    }
     true
+}
+
+/// The title's `viewport_perspective` as it was.
+static PERSPECTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `viewport_perspective(viewport, fov, aspect, near, far,
+/// flag)`: the same, with the field of view VR `immersive` asks for its
+/// caller (`larp_hle::vr::fov`), known by the return address.
+extern "system" fn perspective(viewport: usize, fov: f32, aspect: f32, near: f32, far: f32, flag: u8) -> usize {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let mut site: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: one frame into a local; the frame skipped is this function's
+    // own, so the one captured is the title's call.
+    let site = if unsafe { RtlCaptureStackBackTrace(1, 1, &mut site, std::ptr::null_mut()) } == 1 { site as usize } else { 0 };
+    let asked = fov;
+    let fov = larp_hle::vr::fov::asked(site, fov);
+    if larp_hle::vr::fov::is_game(site) {
+        // The camera whose apply this is, is the game's (`camera_applied`).
+        let owner = APPLYING.with(|a| a.get());
+        if owner != 0 {
+            GAME_OWNER.store(owner, Ordering::Relaxed);
+        }
+    }
+    if fov != asked && flag != 0 {
+        // The game camera's wrapper (title+0x875AF0) sets the second
+        // projection (+0x6E0: near, far, field of view, aspect) itself and
+        // asks this to leave it: widened the same, else what is drawn from
+        // one and decided from the other disagree at the edges.
+        let second = (viewport + 0x6E8) as *mut f32;
+        // SAFETY: the viewport the title passed, which has the field.
+        unsafe {
+            if (second.read_unaligned() - asked).abs() < 0.01 {
+                second.write_unaligned(fov);
+            }
+        }
+    }
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, with this signature.
+    let original: extern "system" fn(usize, f32, f32, f32, f32, u8) -> usize =
+        unsafe { std::mem::transmute(PERSPECTIVE.load(Ordering::Acquire)) };
+    original(viewport, fov, aspect, near, far, flag)
+}
+
+std::thread_local! {
+    /// The camera owner whose `camera_apply` this thread is in (0: none).
+    static APPLYING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The owner (`camera_apply`'s first argument) of the game camera: the one
+/// whose apply called `viewport_perspective` from its learnt place.
+static GAME_OWNER: AtomicUsize = AtomicUsize::new(0);
+
+/// The title's `camera_apply` as it was.
+static CAMERA_APPLY: AtomicUsize = AtomicUsize::new(0);
+
+/// A camera frame's bytes that `camera_apply` and what it calls read (to
+/// `+0xA8`), aligned as the title's are (it reads the rows with `vmovdqa`).
+#[repr(C, align(16))]
+struct CameraFrame([u8; 0xB0]);
+
+/// In place of `camera_apply(owner, frame)` (title+0x874E80), which makes
+/// a viewport's camera and projection from a camera frame (rows right,
+/// forward, up and position at `+0x00..+0x40`, field of view, near and far
+/// at `+0x50`): for the game camera, in VR `immersive` with
+/// `LARP_VR_6DOF=1`, the same with the position moved by the head
+/// (`larp_hle::vr::sixdof`), in a copy: the title's own frame is not
+/// changed, so nothing of its camera logic sees it.
+extern "system" fn camera_applied(owner: usize, frame: *const u8) -> usize {
+    // SAFETY: what the detour stored before this could be reached.
+    let original: extern "system" fn(usize, *const u8) -> usize =
+        unsafe { std::mem::transmute(CAMERA_APPLY.load(Ordering::Acquire)) };
+    let before = APPLYING.with(|a| a.replace(owner));
+    let mut copy = CameraFrame([0; 0xB0]);
+    let mut given = frame;
+    if owner == GAME_OWNER.load(Ordering::Relaxed) && !frame.is_null() {
+        // SAFETY: the title's frame, read where `camera_apply` reads it.
+        let (right, position) = unsafe {
+            let f = frame as *const [f32; 4];
+            (f.read_unaligned(), f.add(3).read_unaligned())
+        };
+        // The sector the position is within (its fourth float's bits, two
+        // `i16`), as the viewport's camera adds it.
+        let bits = position[3].to_bits();
+        let scale = [0, 1].map(|i| f32::from_bits(SECTOR_SCALE[i].load(Ordering::Relaxed)));
+        let sector = [f32::from(bits as u16 as i16) * scale[0], f32::from((bits >> 16) as u16 as i16) * scale[1]];
+        if let Some(moved) = larp_hle::vr::sixdof::camera_position(
+            [right[0], right[1], right[2]],
+            [position[0], position[1], position[2]],
+            sector,
+        ) {
+            // SAFETY: as above, the bytes the function reads.
+            unsafe { std::ptr::copy_nonoverlapping(frame, copy.0.as_mut_ptr(), 0xA8) };
+            for (i, v) in moved.iter().enumerate() {
+                copy.0[0x30 + i * 4..0x34 + i * 4].copy_from_slice(&v.to_le_bytes());
+            }
+            given = copy.0.as_ptr();
+        }
+    }
+    let r = original(owner, given);
+    APPLYING.with(|a| a.set(before));
+    r
+}
+
+/// What a camera frame's sector counts are scaled by (`f32` bits; 0 while
+/// not known, when the frames' positions are taken as they are).
+static SECTOR_SCALE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+fn camera_apply_hook(blake3_hex: &str, base: usize) {
+    let Some(h) = larp_game::hooks::hooks(blake3_hex) else {
+        return;
+    };
+    let Some(f) = h.camera_apply else {
+        println!("vr             6DoF from the picture only: no camera_apply for this build");
+        return;
+    };
+    if let Some(rva) = h.camera_sector_scale {
+        // SAFETY: two `f32` in the title's mapped image (its constants).
+        let scale = unsafe { ((base + rva) as *const [f32; 2]).read_unaligned() };
+        if scale.iter().all(|s| s.is_finite() && *s > 0.0 && *s < 1e5) {
+            for (slot, s) in SECTOR_SCALE.iter().zip(scale) {
+                slot.store(s.to_bits(), Ordering::Relaxed);
+            }
+        }
+    }
+
+    // SAFETY: as for `viewport_perspective`.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, camera_applied as *const () as usize, &CAMERA_APPLY) } {
+        Ok(()) => tracing::debug!("hook: camera_apply at title+{:#x} (VR immersive 6DoF)", f.rva),
+        Err(e) => println!("vr             6DoF from the picture only: camera_apply at title+{:#x} not placed: {e}", f.rva),
+    }
+}
+
+fn perspective_hook(blake3_hex: &str, base: usize) {
+    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.perspective) else {
+        println!("vr             game field of view stays the game's own: no viewport_perspective for this build");
+        return;
+    };
+    larp_hle::vr::fov::image_base(base);
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, perspective as *const () as usize, &PERSPECTIVE) } {
+        Ok(()) => tracing::debug!("hook: viewport_perspective at title+{:#x} (VR immersive field of view)", f.rva),
+        Err(e) => println!("vr             game field of view stays the game's own: viewport_perspective at title+{:#x} not placed: {e}", f.rva),
+    }
 }
 
 /// The FidelityFX object's render size as it was.

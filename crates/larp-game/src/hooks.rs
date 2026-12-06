@@ -1257,6 +1257,27 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
+    /// `viewport_perspective(viewport, fov, aspect, near, far, flag)`:
+    /// every viewport's projection is set through it (near, far, vertical
+    /// field of view in degrees and aspect at viewport `+0x6D0`, the same
+    /// for the second projection at `+0x6E0` when `flag` is 0; tan of half
+    /// the field of view at `+0x6F4`, times the aspect at `+0x6F0`), then
+    /// it jumps to the matrices' builder (title+0x4FA2370), which reads them
+    /// back. Called from 32 places: the game camera, reflections, cube maps,
+    /// menu scenes. Detoured for VR `immersive` (`larp_gpu::vr::fov`).
+    pub perspective: Option<Function>,
+    /// `camera_apply(owner, frame)`: makes a viewport's camera and
+    /// projection from a camera frame (rows right, forward, up, position at
+    /// `+0x00..+0x40`; field of view, near, far at `+0x50`; flags at
+    /// `+0xA4`), calling `viewport_perspective` for it. One caller
+    /// (title+0x4A24896). Detoured for VR `immersive` 6DoF.
+    pub camera_apply: Option<Function>,
+    /// Offset in the image of the two `f32` a camera frame's sector counts
+    /// are scaled by: the frame's position row holds the place within a
+    /// sector in x, y, z and, in its fourth float's bits, the sector's x and
+    /// y as two `i16`; the viewport's camera (title+0x875BC0) is at x + sx
+    /// times the first, y + sy times the second.
+    pub camera_sector_scale: Option<usize>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1955,6 +1976,20 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
+    perspective: Some(Function {
+        // push rsi; sub rsp, 30h.
+        rva: 0x51D_15D0,
+        entry: &[0x56, 0x48, 0x83, 0xEC, 0x30],
+        rip_relative: &[],
+    }),
+    camera_apply: Some(Function {
+        // push r15; push r14; push rsi.
+        rva: 0x87_4E80,
+        entry: &[0x41, 0x57, 0x41, 0x56, 0x56],
+        rip_relative: &[],
+    }),
+    // 32 m and 32 m.
+    camera_sector_scale: Some(0x615_9C90),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
