@@ -1,0 +1,2143 @@
+//! VR output (`LARP_VR=1`) through OpenXR, in one of two modes
+//! (`LARP_VR_MODE`):
+//!
+//! - `screen` (the default): the finished picture, interface and all, on a
+//!   big screen in the room (a curved cylinder where the runtime has
+//!   `XR_KHR_composition_layer_cylinder`, else a flat quad), placed in
+//!   front of where the head looked when the session started and again
+//!   with F11 or when the runtime recentres (`LARP_VR_FOLLOW=1`: fixed to
+//!   the head). With depth (below) each eye sees its own picture, so the
+//!   scene stands in depth behind and in front of the screen, as a 3D film.
+//!
+//! Ctrl+F11 switches between the two while the game runs.
+//!
+//! - `immersive`: the two eyes' pictures fill the headset as a projection
+//!   layer at the title's own field of view and at true scale (the eyes an
+//!   eye-distance apart in the world), and the title's camera follows the
+//!   head: its turns are handed to the title's look cameras
+//!   ([`take_head_look`], from `larp-hle` `mousehook`), and each picture is
+//!   shown where the head looked when its frame was drawn, so the
+//!   compositor holds it still in the room while the next one comes.
+//!
+//! The two eyes come from the title's one picture and its depth buffer
+//! ([`gpu`], depth-image-based rendering): the title draws one view, so
+//! what is hidden behind a near object in it is missing for the other eye
+//! (filled from the background beside it), but every point stands at its
+//! true distance. Depth is there when an upscaler answers the title's
+//! FidelityFX dispatch (DLSS, FSR, DittoSR, at any quality): its depth
+//! buffer is copied there ([`dispatched`]) and paired with the frame's
+//! present as frame generation pairs it (by title list, at submission:
+//! [`submitted`]). Without depth both modes show the flat screen. The
+//! title's interface is kept at one distance (the screen's plane, or
+//! `LARP_VR_HUD_DISTANCE`), told apart from the scene by comparing the
+//! picture with the colour without the interface (`crate::hudless`, or the
+//! title's first plane where it presents its interface as a second).
+//!
+//! The order of things:
+//! - before the host device is made ([`adapter`]), the OpenXR loader
+//!   (`openxr_loader.dll`, beside `larp.exe` or on the search path) is
+//!   opened, an instance with `XR_KHR_D3D12_enable` made and the headset's
+//!   system found; the device is then made on the adapter the runtime
+//!   names. Any failure here leaves VR off and the window as it was.
+//! - once the device and its graphics queue exist ([`device_made`]), a
+//!   thread of ours (`larp-vr`) makes the session on that queue and runs
+//!   OpenXR's frame loop at the headset's rate.
+//! - at each present ([`record`]), while the session shows something, the
+//!   composited back buffer, the colour without the interface and the
+//!   frame's depth are copied into textures of ours, in the present's own
+//!   list; once that list is submitted ([`published`]) they are the newest
+//!   picture.
+//! - the `larp-vr` thread draws each new picture into the session's
+//!   swapchain (once a picture: the layers point at it until the next),
+//!   and submits the layers at every headset frame.
+//!
+//! Everything goes to the same queue, so the copies and the draws that
+//! read them are ordered by the queue; nothing waits on the other side.
+
+pub mod fov;
+mod gpu;
+mod head;
+pub mod pad;
+pub mod sixdof;
+mod view;
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
+
+use openxr as xr;
+use windows::Win32::Foundation::LUID;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+};
+use windows::core::Interface;
+
+use crate::object::This;
+
+/// Whether VR output was asked for (`LARP_VR=1`).
+pub fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_VR").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+/// Whether a headset was found and VR output is on: decided before the
+/// host device is made, and then fixed.
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Acquire)
+}
+
+/// Whether the two eyes are made from depth: VR on and `LARP_VR_3D` not off.
+pub fn stereo() -> bool {
+    active() && settings().three_d
+}
+
+/// Whether the head may turn the title's camera: asked for (`LARP_VR=1`,
+/// `LARP_VR_HEAD_LOOK` not off), before anything is known of the headset.
+/// For the look hook's install, in either mode, since Ctrl+F11 switches to
+/// `immersive` at any time; [`take_head_look`] gives nothing in `screen`.
+pub fn head_look_asked() -> bool {
+    enabled() && settings().head_look
+}
+
+/// For the title's look function, as it fills look camera `block`: the
+/// head's turn since its last call, `(heading, pitch)` in radians (Z up:
+/// counter-clockwise seen from above, and up). `None` while the head does
+/// not turn the camera (VR off, another mode, no headset frames yet).
+pub fn take_head_look(block: usize) -> Option<(f32, f32)> {
+    if !active()
+        || !head_look_asked()
+        || !IMMERSIVE.load(Ordering::Acquire)
+        || !SHOWING.load(Ordering::Acquire)
+    {
+        return None;
+    }
+    head::take_look(block)
+}
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The mode now: `immersive` (else `screen`). From `LARP_VR_MODE`, switched
+/// by Ctrl+F11.
+static IMMERSIVE: AtomicBool = AtomicBool::new(false);
+/// The session shows something: presents copy their picture for it.
+static SHOWING: AtomicBool = AtomicBool::new(false);
+/// Put the screen in front of the head again at the next headset frame.
+static RECENTER: AtomicBool = AtomicBool::new(false);
+
+/// Put the screen in front of where the head looks now (F11 in the
+/// headset's window, or a call of the layer's).
+pub fn recenter() {
+    RECENTER.store(true, Ordering::Release);
+}
+
+/// F11: [`recenter`] after `LARP_VR_RECENTER_DELAY` seconds, beeping each
+/// second and higher at the recentre, so there is time to sit back. Another
+/// F11 while it counts is let be.
+fn recenter_soon() {
+    static COUNTING: AtomicBool = AtomicBool::new(false);
+    let delay = settings().recenter_delay;
+    if delay <= 0.0 {
+        recenter();
+        return;
+    }
+    if COUNTING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("larp vr recentre".into())
+        .spawn(move || {
+            use windows_sys::Win32::System::Diagnostics::Debug::Beep;
+            let whole = (delay.round() as u32).max(1);
+            for left in (1..=whole).rev() {
+                println!("vr             recentring in {left}");
+                // SAFETY: plain call; it returns when the tone has played.
+                unsafe { Beep(880, 120) };
+                std::thread::sleep(Duration::from_millis(880));
+            }
+            recenter();
+            // SAFETY: as above.
+            unsafe { Beep(1320, 250) };
+            println!("vr             recentred");
+            COUNTING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        COUNTING.store(false, Ordering::Release);
+        recenter();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Screen,
+    Immersive,
+}
+
+/// How `immersive` makes the two eyes (`LARP_VR_STEREO`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Stereo {
+    /// The title draws them in turn (as `alternate`), and each eye shows
+    /// the newest frame, whichever eye it was drawn for, made over for its
+    /// place from its depth, over its own last frame, which shows what the
+    /// newest does not (`hybrid`, the default): every eye new at every
+    /// frame, nothing guessed.
+    Hybrid,
+    /// The title draws them in turn: its camera moved to the left eye for
+    /// one frame and to the right for the next, each eye showing its own
+    /// (`alternate`).
+    Alternate,
+    /// Both from each frame and its depth (`depth`).
+    Depth,
+}
+
+/// The settings, from the environment.
+struct Settings {
+    mode: Mode,
+    /// From the eyes, in metres (`LARP_VR_DISTANCE`, 0.5 to 50, default 3).
+    distance: f32,
+    /// The screen's width, in metres (`LARP_VR_SCREEN_WIDTH`, 0.25 to 100,
+    /// default 4): at the defaults it fills about 67 degrees of view.
+    width: f32,
+    /// Curved where the runtime can (`LARP_VR_CURVED`, default on).
+    curved: bool,
+    /// Fixed to the head rather than the room (`LARP_VR_FOLLOW`, default off).
+    follow: bool,
+    /// Up (+) or down (-) from eye height, in metres (`LARP_VR_HEIGHT`,
+    /// -5 to 5, default 0).
+    height: f32,
+    /// The eyes from depth (`LARP_VR_3D`, default on).
+    three_d: bool,
+    /// `screen`: how far apart the eyes' pictures are at the far end, as a
+    /// share of the default 3% of the width (`LARP_VR_3D_STRENGTH`, 0 to 3,
+    /// default 1).
+    strength: f32,
+    /// `screen`: the title's distance, in its metres, that lands in the
+    /// screen's plane (`LARP_VR_CONVERGENCE`, 0.5 to 100, default 5:
+    /// about where the third-person camera holds the player).
+    convergence: f32,
+    /// `immersive`: the depth, times true scale (`LARP_VR_DEPTH`, 0.1 to 4,
+    /// default 1); more makes the world look smaller and nearer.
+    depth: f32,
+    /// `immersive`: where the interface stands, in metres
+    /// (`LARP_VR_HUD_DISTANCE`, 0.5 to 50, default 2.5).
+    hud_distance: f32,
+    /// `immersive`: the head turns the title's camera (`LARP_VR_HEAD_LOOK`,
+    /// default on).
+    head_look: bool,
+    /// `immersive`: the head's place moves the eyes too, from where it was
+    /// at the last recentre (`LARP_VR_6DOF`: the title's camera, the
+    /// default; `picture`: rebuilt from the picture only; `0`), by at most
+    /// this far, in metres (`LARP_VR_6DOF_LIMIT`, 0.05 to 2, default 1 with
+    /// the camera, 0.5 from the picture).
+    six_dof: sixdof::SixDof,
+    six_dof_limit: f32,
+    /// `immersive`: each eye's drawing, times the runtime's recommended size
+    /// (`LARP_VR_EYE_SCALE`, 0.3 to 1.5, default 0.7: the picture rarely
+    /// has more detail than that, and it costs the game's frame rate).
+    eye_scale: f32,
+    /// Seconds from F11 to the recentre, with a beep each second
+    /// (`LARP_VR_RECENTER_DELAY`, 0 to 10, default 3).
+    recenter_delay: f32,
+    /// `immersive`: how the eyes are made (`LARP_VR_STEREO`).
+    stereo: Stereo,
+    /// `immersive`: where the eyes look outside the title's picture, what
+    /// was seen there last, this bright (`LARP_VR_FILL`, default on;
+    /// `LARP_VR_FILL_DIM`, 0 to 1, default 0.6).
+    fill: bool,
+    fill_dim: f32,
+    /// `immersive`: the title's own vertical field of view widened to the
+    /// headset's (`LARP_VR_FOV`: `auto`, the default; `game`; or degrees,
+    /// 40 to 140).
+    fov: fov::Wanted,
+}
+
+fn settings() -> &'static Settings {
+    static SETTINGS: OnceLock<Settings> = OnceLock::new();
+    SETTINGS.get_or_init(|| {
+        let number = |name: &str, default: f32, low: f32, high: f32| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .map_or(default, |v| v.clamp(low, high))
+        };
+        let switch = |name: &str, default: bool| match std::env::var(name) {
+            Ok(v) => matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            ),
+            Err(_) => default,
+        };
+        let mode = match std::env::var("LARP_VR_MODE")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Ok("immersive" | "full" | "3d") => Mode::Immersive,
+            _ => Mode::Screen,
+        };
+        let six_dof = sixdof::parse(std::env::var("LARP_VR_6DOF").ok().as_deref());
+        let settings = Settings {
+            mode,
+            distance: number("LARP_VR_DISTANCE", 3.0, 0.5, 50.0),
+            width: number("LARP_VR_SCREEN_WIDTH", 4.0, 0.25, 100.0),
+            curved: switch("LARP_VR_CURVED", true),
+            follow: switch("LARP_VR_FOLLOW", false),
+            height: number("LARP_VR_HEIGHT", 0.0, -5.0, 5.0),
+            three_d: switch("LARP_VR_3D", true),
+            strength: number("LARP_VR_3D_STRENGTH", 1.0, 0.0, 3.0),
+            convergence: number("LARP_VR_CONVERGENCE", 5.0, 0.5, 100.0),
+            depth: number("LARP_VR_DEPTH", 1.0, 0.1, 4.0),
+            hud_distance: number("LARP_VR_HUD_DISTANCE", 2.5, 0.5, 50.0),
+            head_look: switch("LARP_VR_HEAD_LOOK", true),
+            six_dof,
+            six_dof_limit: number(
+                "LARP_VR_6DOF_LIMIT",
+                if six_dof == sixdof::SixDof::Camera {
+                    1.0
+                } else {
+                    0.5
+                },
+                0.05,
+                2.0,
+            ),
+            eye_scale: number("LARP_VR_EYE_SCALE", 0.7, 0.3, 1.5),
+            recenter_delay: number("LARP_VR_RECENTER_DELAY", 3.0, 0.0, 10.0),
+            stereo: match std::env::var("LARP_VR_STEREO")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Ok("depth" | "dibr") => Stereo::Depth,
+                Ok("alternate") => Stereo::Alternate,
+                _ => Stereo::Hybrid,
+            },
+            fill: switch("LARP_VR_FILL", true),
+            fill_dim: number("LARP_VR_FILL_DIM", 0.6, 0.0, 1.0),
+            fov: fov::parse(std::env::var("LARP_VR_FOV").ok().as_deref()),
+        };
+        if enabled() {
+            tracing::info!(
+                mode = ?settings.mode,
+                three_d = settings.three_d,
+                distance = settings.distance,
+                width = settings.width,
+                curved = settings.curved,
+                follow = settings.follow,
+                height = settings.height,
+                strength = settings.strength,
+                convergence = settings.convergence,
+                depth = settings.depth,
+                hud_distance = settings.hud_distance,
+                head_look = settings.head_look,
+                six_dof = ?settings.six_dof,
+                six_dof_limit = settings.six_dof_limit,
+                eye_scale = settings.eye_scale,
+                recenter_delay = settings.recenter_delay,
+                stereo = ?settings.stereo,
+                fill = settings.fill,
+                fill_dim = settings.fill_dim,
+                fov = ?settings.fov,
+                "VR: settings"
+            );
+        }
+        settings
+    })
+}
+
+/// What [`adapter`] found, for [`device_made`].
+struct Prepared {
+    instance: xr::Instance,
+    system: xr::SystemId,
+    cylinder: bool,
+    max_size: (u32, u32),
+    /// The Steam Frame controllers' extension is on.
+    frame: bool,
+}
+
+static PREPARED: Mutex<Option<Prepared>> = Mutex::new(None);
+
+fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Before the host device is made: with `LARP_VR=1`, the adapter the
+/// headset's runtime renders on, which the device must be made on. `None`
+/// with VR off, or if no runtime or headset was found (said once, and VR
+/// stays off).
+pub(crate) fn adapter() -> Option<IDXGIAdapter1> {
+    if !enabled() {
+        return None;
+    }
+    let (prepared, luid) = match prepare() {
+        Ok(found) => found,
+        Err(why) => {
+            tracing::warn!("VR: off ({why}); the game shows in its window only");
+            println!("vr             off: {why}");
+            return None;
+        }
+    };
+    // SAFETY: plain factory creation and a lookup by LUID.
+    let adapter = unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid))
+    };
+    match adapter {
+        Ok(adapter) => {
+            ACTIVE.store(true, Ordering::Release);
+            *held(&PREPARED) = Some(prepared);
+            Some(adapter)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "VR: off (the headset's adapter was not found)");
+            println!("vr             off: the headset's graphics adapter was not found");
+            None
+        }
+    }
+}
+
+fn prepare() -> Result<(Prepared, LUID), String> {
+    // SAFETY: the loader is the Khronos one (or a runtime's), which keeps
+    // to the specification.
+    let entry = unsafe { xr::Entry::load(&()) }
+        .map_err(|e| format!("no OpenXR loader: put openxr_loader.dll beside larp.exe ({e})"))?;
+    let available = entry
+        .enumerate_extensions()
+        .map_err(|e| format!("OpenXR extensions not listed: {e}"))?;
+    if !available.khr_d3d12_enable {
+        return Err("the OpenXR runtime has no Direct3D 12 support (XR_KHR_D3D12_enable)".into());
+    }
+    let mut wanted = xr::ExtensionSet::default();
+    wanted.khr_d3d12_enable = true;
+    wanted.khr_composition_layer_cylinder = available.khr_composition_layer_cylinder;
+    // The Steam Frame controllers as themselves, where the runtime has them.
+    let frame = pad::frame_extension(&available).filter(|_| pad::wanted());
+    if let Some(name) = &frame {
+        wanted.other.push(name.clone());
+    }
+    let instance = entry
+        .create_instance(
+            &xr::ApplicationInfo {
+                application_name: "larp",
+                application_version: 1,
+                engine_name: "larp",
+                engine_version: 1,
+                api_version: xr::Version::new(1, 0, 0),
+            },
+            &wanted,
+            &[],
+            &(),
+        )
+        .map_err(|e| format!("no OpenXR instance: {e}"))?;
+    if let Ok(properties) = instance.properties() {
+        tracing::info!(
+            runtime = %properties.runtime_name,
+            version = %format_args!(
+                "{}.{}.{}",
+                properties.runtime_version.major(),
+                properties.runtime_version.minor(),
+                properties.runtime_version.patch()
+            ),
+            "VR: OpenXR runtime"
+        );
+    }
+    let system = instance
+        .system(xr::FormFactor::HEAD_MOUNTED_DISPLAY)
+        .map_err(|e| format!("no headset found (is it on and is its runtime running?): {e}"))?;
+    let max_size = match instance.system_properties(system) {
+        Ok(p) => {
+            tracing::info!(
+                headset = %p.system_name,
+                max_width = p.graphics_properties.max_swapchain_image_width,
+                max_height = p.graphics_properties.max_swapchain_image_height,
+                "VR: headset found"
+            );
+            println!("vr             headset: {}", p.system_name);
+            (
+                p.graphics_properties.max_swapchain_image_width,
+                p.graphics_properties.max_swapchain_image_height,
+            )
+        }
+        Err(_) => (4096, 4096),
+    };
+    // Asked before a session can be made, as the extension requires.
+    let requirements = instance
+        .graphics_requirements::<xr::D3D12>(system)
+        .map_err(|e| format!("no Direct3D 12 requirements from the runtime: {e}"))?;
+    if requirements.min_feature_level > D3D_FEATURE_LEVEL_12_0_VALUE {
+        tracing::warn!(
+            needed = requirements.min_feature_level,
+            "VR: the runtime asks for a higher feature level than the layer's device has"
+        );
+    }
+    let luid = LUID {
+        LowPart: requirements.adapter_luid.LowPart,
+        HighPart: requirements.adapter_luid.HighPart,
+    };
+    Ok((
+        Prepared {
+            instance,
+            system,
+            cylinder: available.khr_composition_layer_cylinder,
+            max_size,
+            frame: frame.is_some(),
+        },
+        luid,
+    ))
+}
+
+/// `D3D_FEATURE_LEVEL_12_0`.
+const D3D_FEATURE_LEVEL_12_0_VALUE: i32 = 0xc000;
+
+/// D3D12 objects, free-threaded, to move between threads.
+struct Sent<T>(T);
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl<T> Send for Sent<T> {}
+
+/// Once the host device and its graphics queue exist: makes the session
+/// and starts the `larp-vr` thread, if [`adapter`] found a headset.
+pub(crate) fn device_made(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+    let Some(prepared) = held(&PREPARED).take() else {
+        return;
+    };
+    let objects = Sent((device.clone(), queue.clone()));
+    let started = std::thread::Builder::new()
+        .name("larp-vr".into())
+        .spawn(move || {
+            let Sent((device, queue)) = objects;
+            match run(prepared, &device, &queue) {
+                Ok(()) => {
+                    tracing::info!("VR: the session ended; the game shows in its window only")
+                }
+                Err(why) => {
+                    tracing::warn!("VR: stopped ({why}); the game shows in its window only")
+                }
+            }
+            SHOWING.store(false, Ordering::Release);
+        });
+    if let Err(e) = started {
+        tracing::warn!(error = %e, "VR: no thread for the headset");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The title's side: depth at the upscaler dispatch, copies at the present.
+
+/// What a frame's dispatch tells of its depth and camera.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Frame {
+    /// The part of the depth texture drawn into (render pixels).
+    render: [u32; 2],
+    /// The camera's near and far plane (the far one may be endless), and
+    /// whether its depth is inverted (near at 1).
+    near: f32,
+    far: f32,
+    inverted: bool,
+    /// Vertical field of view, radians.
+    fov: f32,
+    /// The head at the title's last ask for the look before the dispatch
+    /// (else at the dispatch), and whether it turned the title's camera.
+    head: Option<head::Head>,
+    head_live: bool,
+    /// The title camera's pitch (radians, up), and its right, up and back
+    /// in the title's world, if its camera is read on this build.
+    title_pitch: Option<f32>,
+    axes: Option<[[f32; 3]; 3]>,
+    /// The room offset the title's camera was moved by for this frame
+    /// (`sixdof`), already in its picture, and the eye it was drawn for
+    /// when the title draws them in turn.
+    applied: [f32; 3],
+    eye: Option<usize>,
+}
+
+/// A copy of a frame's depth, of the title's depth texture's size, in a
+/// format shaders can read it in (`view_format`); in the common state
+/// between lists.
+struct DepthCopy {
+    texture: ID3D12Resource,
+    /// The title texture's width, height and format, which it was made for.
+    made_for: (u64, u32, i32),
+    view_format: DXGI_FORMAT,
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for DepthCopy {}
+// SAFETY: as above; nothing in it changes after it is made.
+unsafe impl Sync for DepthCopy {}
+
+/// A frame's dispatch, until its present.
+struct Dispatch {
+    depth: Arc<DepthCopy>,
+    frame: Frame,
+}
+
+static DEPTH_POOL: Mutex<Vec<Arc<DepthCopy>>> = Mutex::new(Vec::new());
+static PENDING: Mutex<Vec<(usize, Dispatch)>> = Mutex::new(Vec::new());
+static SUBMITTED: Mutex<Option<Dispatch>> = Mutex::new(None);
+
+/// The depth formats the layer can read, as `(typeless, read as)`.
+fn depth_formats(format: DXGI_FORMAT) -> Option<(DXGI_FORMAT, DXGI_FORMAT)> {
+    Some(match format.0 {
+        39..=41 => (DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT),
+        44..=46 => (
+            DXGI_FORMAT_R24G8_TYPELESS,
+            DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        ),
+        19..=21 => (
+            DXGI_FORMAT_R32G8X24_TYPELESS,
+            DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+        ),
+        53 | 55 | 56 => (DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UNORM),
+        _ => return None,
+    })
+}
+
+/// The colour formats a picture is copied in, as `(typeless, read as)`.
+fn colour_formats(format: DXGI_FORMAT) -> Option<(DXGI_FORMAT, DXGI_FORMAT)> {
+    let read = crate::host::swap_format(format)?;
+    let typeless = match format.0 {
+        27..=32 => DXGI_FORMAT_R8G8B8A8_TYPELESS,
+        87 | 90 | 91 => DXGI_FORMAT_B8G8R8A8_TYPELESS,
+        23..=25 => DXGI_FORMAT_R10G10B10A2_TYPELESS,
+        9..=14 => DXGI_FORMAT_R16G16B16A16_TYPELESS,
+        _ => return None,
+    };
+    Some((typeless, read))
+}
+
+fn said_once(flag: &AtomicBool, what: impl FnOnce()) {
+    if !flag.swap(true, Ordering::Relaxed) {
+        what();
+    }
+}
+
+/// A copy for the title's depth texture `depth`: one of the pool no
+/// dispatch or list still holds, else a new one.
+fn depth_copy(depth: &ID3D12Resource) -> Option<Arc<DepthCopy>> {
+    // SAFETY: a live texture.
+    let desc = unsafe { depth.GetDesc() };
+    let made_for = (desc.Width, desc.Height, desc.Format.0);
+    let Some((typeless, view_format)) = depth_formats(desc.Format) else {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        said_once(&SAID, || {
+            tracing::warn!(
+                format = desc.Format.0,
+                "VR: the title's depth is in a format not read here; no 3D (said once)"
+            )
+        });
+        return None;
+    };
+    let mut pool = held(&DEPTH_POOL);
+    pool.retain(|c| c.made_for == made_for);
+    if let Some(free) = pool.iter().find(|c| Arc::strong_count(c) == 1) {
+        return Some(free.clone());
+    }
+    if pool.len() >= 6 {
+        return None;
+    }
+    let mut ours = desc;
+    ours.Format = typeless;
+    ours.Alignment = 0;
+    ours.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    let texture = crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COMMON)?;
+    let made = Arc::new(DepthCopy {
+        texture,
+        made_for,
+        view_format,
+    });
+    pool.push(made.clone());
+    Some(made)
+}
+
+/// The title's upscaler dispatch was answered on `list`, the host side of
+/// `title_list`: with VR's 3D on and the session showing, the frame's depth
+/// is copied where the dispatch stands, and its camera and the head noted.
+pub(crate) fn dispatched(
+    list: &crate::host::HostList,
+    title_list: This,
+    d: &crate::dlssfg::Dispatched,
+) {
+    if !stereo() || !SHOWING.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(depth) = crate::resource::host_resource(d.depth) else {
+        return;
+    };
+    let Some(copy) = depth_copy(depth) else {
+        return;
+    };
+    const COPY_SOURCE: u32 = 0x800;
+    crate::list::uses(list, d.depth, COPY_SOURCE);
+    // SAFETY: an open host list; the title's depth in the layout it hands
+    // it to its upscaler in, which a copy may read (as frame generation's
+    // copy does); ours in the common state.
+    unsafe {
+        list.list.ResourceBarrier(&[transition(
+            &copy.texture,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )]);
+        list.list.CopyResource(&copy.texture, depth);
+        list.list.ResourceBarrier(&[transition(
+            &copy.texture,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COMMON,
+        )]);
+    }
+    list.hold(Box::new(copy.clone()));
+    let camera = crate::dlssfg::camera_now();
+    if let Some(camera) = &camera {
+        head::title_camera(&camera.matrix);
+        fov::seen(camera.fov_degrees);
+    }
+    let (a, b) = (d.planes[0], d.planes[1]);
+    let (mut near, mut far) = (a.min(b), a.max(b));
+    if !(near.is_finite() && near > 0.0) {
+        near = camera.map_or(0.1, |c| c.near).max(0.01);
+    }
+    if !far.is_finite() || far <= near {
+        far = f32::INFINITY;
+    }
+    let fov = if d.fov.is_finite() && d.fov > 0.05 && d.fov < 3.0 {
+        d.fov
+    } else {
+        camera.map_or(50f32.to_radians(), |c| c.fov_degrees.to_radians())
+    };
+    let (applied, eye) = camera.map_or(([0.0; 3], None), |c| {
+        sixdof::applied([c.matrix[3][0], c.matrix[3][1], c.matrix[3][2]])
+    });
+    let frame = Frame {
+        render: d.render,
+        near,
+        far: if far.is_finite() { far } else { 1e9 },
+        inverted: d.depth_inverted,
+        fov,
+        head: head::given().or_else(head::latest),
+        head_live: head::live(),
+        title_pitch: camera.and(head::title_pitch()),
+        axes: camera.and_then(|c| axes(&c.matrix)),
+        applied,
+        eye,
+    };
+    let key = title_list as usize;
+    let mut pending = held(&PENDING);
+    pending.retain(|(k, _)| *k != key);
+    if pending.len() >= 8 {
+        pending.remove(0);
+    }
+    pending.push((key, Dispatch { depth: copy, frame }));
+}
+
+/// The camera matrix's right, up and back, made unit and square to each
+/// other; `None` if they are not axes.
+fn axes(matrix: &[[f32; 4]; 4]) -> Option<[[f32; 3]; 3]> {
+    let unit = |v: [f32; 3]| {
+        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        (n.is_finite() && n > 1e-3).then(|| v.map(|c| c / n))
+    };
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let back = unit([matrix[2][0], matrix[2][1], matrix[2][2]])?;
+    let up = unit([matrix[1][0], matrix[1][1], matrix[1][2]])?;
+    let right = unit(cross(up, back))?;
+    let up = cross(back, right);
+    Some([right, up, back])
+}
+
+/// The title submits `lists` on the thread that presents: a dispatch in
+/// one of them is the next present's.
+pub(crate) fn submitted(lists: &[This]) {
+    let mut pending = held(&PENDING);
+    if pending.is_empty() {
+        return;
+    }
+    for &list in lists {
+        if let Some(i) = pending.iter().position(|(k, _)| *k == list as usize) {
+            let (_, dispatch) = pending.remove(i);
+            *held(&SUBMITTED) = Some(dispatch);
+        }
+    }
+}
+
+/// The newest picture, for the `larp-vr` thread: textures of ours in the
+/// common state, which the presents' lists write.
+#[derive(Clone)]
+pub(crate) struct Picture {
+    texture: ID3D12Resource,
+    width: u32,
+    height: u32,
+    /// What the picture's texture is read as (a format a swap chain shows).
+    format: DXGI_FORMAT,
+    /// The colour without the interface, read as `format`, if known.
+    bare: Option<ID3D12Resource>,
+    depth: Option<DepthView>,
+    frame: Option<Frame>,
+    serial: u64,
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Picture {}
+
+#[derive(Clone)]
+pub(crate) struct DepthView {
+    texture: ID3D12Resource,
+    view_format: DXGI_FORMAT,
+}
+
+/// The present thread's copies: textures, the size and format each was
+/// made for, and the picture made at the last present, until it is
+/// submitted.
+#[derive(Default)]
+struct Copies {
+    /// One set of copies for each eye while the title draws them in turn
+    /// (the second only then), so that each eye's last picture stays.
+    slots: [Slot; 2],
+    /// The slot of the last present.
+    last: usize,
+    /// Presents since the last frame's depth.
+    without_depth: u32,
+    staged: Option<Picture>,
+}
+
+#[derive(Default)]
+struct Slot {
+    picture: Option<(ID3D12Resource, [u32; 2], DXGI_FORMAT)>,
+    bare: Option<(ID3D12Resource, (u64, u32, i32))>,
+    depth: Option<(ID3D12Resource, (u64, u32, i32), DXGI_FORMAT)>,
+    /// The last frame's depth: what it was.
+    frame: Option<Frame>,
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Copies {}
+
+static COPIES: Mutex<Option<Copies>> = Mutex::new(None);
+static PUBLISHED: Mutex<Option<Picture>> = Mutex::new(None);
+/// Each eye's last picture, while the title draws them in turn.
+static EYE_PICTURES: Mutex<[Option<Picture>; 2]> = Mutex::new([None, None]);
+static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+/// Where the colour without the interface comes from at a present.
+pub(crate) enum Bare<'a> {
+    /// A copy taken in front of the interface's composite
+    /// (`crate::hudless`), in the copy destination state.
+    Copied(&'a ID3D12Resource),
+    /// The title's first plane, its interface being a later one.
+    Plane(&'a crate::resource::HostTexture),
+    None,
+}
+
+/// A texture of ours like `like` (its size), in `format`, in the common
+/// state: the one in `slot` if it was made for `key`, else a new one (the
+/// old one retired).
+fn ours_like(
+    slot: &mut Option<(ID3D12Resource, (u64, u32, i32))>,
+    like: &D3D12_RESOURCE_DESC,
+    format: DXGI_FORMAT,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Option<ID3D12Resource> {
+    let key = (like.Width, like.Height, format.0);
+    if let Some((texture, made)) = slot.as_ref()
+        && *made == key
+    {
+        return Some(texture.clone());
+    }
+    let mut desc = *like;
+    desc.Format = format;
+    desc.Alignment = 0;
+    desc.MipLevels = 1;
+    desc.DepthOrArraySize = 1;
+    desc.SampleDesc = DXGI_SAMPLE_DESC {
+        Count: 1,
+        Quality: 0,
+    };
+    desc.Flags = flags;
+    let texture = crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_COMMON)?;
+    if let Some((old, _)) = slot.replace((texture.clone(), key)) {
+        crate::host::retire(Sent(old));
+    }
+    Some(texture)
+}
+
+/// At a present, in its list, while the session shows something: copies
+/// `back`, the window's back buffer of `size` and `format` with the whole
+/// picture laid into it; with 3D, also the colour without the interface
+/// (`bare`) and the depth of the frame's dispatch. `back` is in the copy
+/// destination state before and after; the title's textures are in their
+/// layouts at rest. The picture is the newest once the list is submitted
+/// ([`published`]).
+pub(crate) fn record(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    bare: Bare<'_>,
+) {
+    if !SHOWING.load(Ordering::Acquire) {
+        return;
+    }
+    let mut copies = held(&COPIES);
+    let copies = copies.get_or_insert_with(Copies::default);
+    // The depth of the frame's dispatch, if one was submitted since the
+    // last present; else the last one's for a few presents. Its eye, while
+    // the title draws them in turn, picks the copies.
+    let dispatch = if stereo() {
+        held(&SUBMITTED).take()
+    } else {
+        None
+    };
+    let at = match &dispatch {
+        Some(d) => d.frame.eye.unwrap_or(copies.last).min(1),
+        None if stereo() => copies.last,
+        None => 0,
+    };
+    copies.last = at;
+    // The picture.
+    if copies.slots[at]
+        .picture
+        .as_ref()
+        .is_none_or(|p| (p.1, p.2) != (size, format))
+    {
+        match texture(device, size, format) {
+            Ok(texture) => {
+                tracing::info!(
+                    width = size[0],
+                    height = size[1],
+                    format = format.0,
+                    "VR: picture copy made"
+                );
+                if let Some(old) = copies.slots[at].picture.replace((texture, size, format)) {
+                    crate::host::retire(Sent(old.0));
+                }
+            }
+            Err(e) => {
+                static SAID: AtomicBool = AtomicBool::new(false);
+                said_once(
+                    &SAID,
+                    || tracing::warn!(error = %e, "VR: no texture for the picture's copy (said once)"),
+                );
+                return;
+            }
+        }
+    }
+    let Some((picture, _, _)) = copies.slots[at].picture.clone() else {
+        return;
+    };
+    // SAFETY: an open list; live resources in the states named.
+    unsafe {
+        list.ResourceBarrier(&[
+            transition(
+                back,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            ),
+            transition(
+                &picture,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+        ]);
+        list.CopyResource(&picture, back);
+        list.ResourceBarrier(&[
+            transition(
+                &picture,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
+            transition(
+                back,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+        ]);
+    }
+    let mut staged = Picture {
+        texture: picture,
+        width: size[0],
+        height: size[1],
+        format,
+        bare: None,
+        depth: None,
+        frame: None,
+        serial: 0,
+    };
+    if !stereo() {
+        copies.staged = Some(staged);
+        return;
+    }
+    // The colour without the interface, read as the picture is.
+    let from = match &bare {
+        Bare::Copied(texture) => Some((*texture, None)),
+        Bare::Plane(plane) => Some((&plane.texture, Some(*plane))),
+        Bare::None => None,
+    };
+    if let Some((source, plane)) = from {
+        // SAFETY: a live texture.
+        let desc = unsafe { source.GetDesc() };
+        let fits = colour_formats(desc.Format).filter(|(_, read)| *read == format);
+        if let Some((typeless, _)) = fits
+            && let Some(ours) = ours_like(
+                &mut copies.slots[at].bare,
+                &desc,
+                typeless,
+                D3D12_RESOURCE_FLAG_NONE,
+            )
+        {
+            // SAFETY: an open list; our texture in the common state; the
+            // hudless copy in the copy destination state, or the title's
+            // plane in its layout at rest, bracketed for the copy.
+            unsafe {
+                list.ResourceBarrier(&[transition(
+                    &ours,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                match plane {
+                    None => {
+                        list.ResourceBarrier(&[transition(
+                            source,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )]);
+                        list.CopyResource(&ours, source);
+                        list.ResourceBarrier(&[transition(
+                            source,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
+                    }
+                    Some(plane) => {
+                        let (there, back_again) =
+                            crate::barriers::bracket(plane, crate::barriers::ACCESS_COPY_SOURCE);
+                        crate::barriers::record_textures(list, &there);
+                        list.CopyResource(&ours, source);
+                        crate::barriers::record_textures(list, &back_again);
+                    }
+                }
+                list.ResourceBarrier(&[transition(
+                    &ours,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+            staged.bare = Some(ours);
+        }
+    }
+    match dispatch {
+        Some(dispatch) => {
+            // SAFETY: a live texture.
+            let desc = unsafe { dispatch.depth.texture.GetDesc() };
+            let key = (desc.Width, desc.Height, desc.Format.0);
+            if copies.slots[at].depth.as_ref().is_none_or(|d| d.1 != key) {
+                let mut slot = None;
+                let flags = desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+                if let Some(texture) = ours_like(&mut slot, &desc, desc.Format, flags)
+                    && let Some(old) =
+                        copies.slots[at]
+                            .depth
+                            .replace((texture, key, dispatch.depth.view_format))
+                {
+                    crate::host::retire(Sent(old.0));
+                }
+            }
+            if let Some((ours, _, _)) = &copies.slots[at].depth {
+                // SAFETY: an open list; both ours, in the common state.
+                unsafe {
+                    list.ResourceBarrier(&[
+                        transition(
+                            &dispatch.depth.texture,
+                            D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        ),
+                        transition(
+                            ours,
+                            D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        ),
+                    ]);
+                    list.CopyResource(ours, &dispatch.depth.texture);
+                    list.ResourceBarrier(&[
+                        transition(
+                            &dispatch.depth.texture,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        ),
+                        transition(
+                            ours,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        ),
+                    ]);
+                }
+                copies.slots[at].frame = Some(dispatch.frame);
+                copies.without_depth = 0;
+            }
+            // Until this present's list has run.
+            crate::host::retire(Sent(dispatch.depth));
+        }
+        None => copies.without_depth = copies.without_depth.saturating_add(1),
+    }
+    if copies.without_depth > 8 {
+        copies.slots[at].frame = None;
+        static SAID: AtomicBool = AtomicBool::new(false);
+        said_once(&SAID, || {
+            tracing::warn!(
+                "VR: no depth from the title (turn on an upscaler in the F10 menu: DLSS, FSR or DittoSR, any quality); \
+                 the picture stays flat meanwhile (said once)"
+            );
+            println!(
+                "vr             no depth: turn on an upscaler (DLSS / FSR / DittoSR, any quality) in F10 for 3D"
+            );
+        });
+    }
+    if let (Some(frame), Some((depth, _, view_format))) =
+        (copies.slots[at].frame, &copies.slots[at].depth)
+    {
+        staged.depth = Some(DepthView {
+            texture: depth.clone(),
+            view_format: *view_format,
+        });
+        staged.frame = Some(frame);
+    }
+    copies.staged = Some(staged);
+}
+
+/// After a present's list was submitted: what [`record`] copied in it is
+/// the newest picture.
+pub(crate) fn published() {
+    let staged = held(&COPIES).as_mut().and_then(|c| c.staged.take());
+    if let Some(mut picture) = staged {
+        picture.serial = SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(eye) = picture.frame.and_then(|f| f.eye) {
+            held(&EYE_PICTURES)[eye.min(1)] = Some(picture.clone());
+        }
+        *held(&PUBLISHED) = Some(picture);
+    }
+}
+
+fn texture(
+    device: &ID3D12Device,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+) -> windows::core::Result<ID3D12Resource> {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Alignment: 0,
+        Width: u64::from(size[0]),
+        Height: size[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let mut texture: Option<ID3D12Resource> = None;
+    // SAFETY: plain resource creation with valid descriptions.
+    unsafe {
+        device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut texture,
+        )?;
+    }
+    texture.ok_or_else(windows::core::Error::empty)
+}
+
+pub(crate) fn transition(
+    resource: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: a borrowed pointer that the barrier does not release.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The headset's side.
+
+/// The swapchain formats tried, best first: sRGB ones, which the runtime
+/// reads as sRGB-encoded and the draws write linear light into.
+const FORMATS: [DXGI_FORMAT; 4] = [
+    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+    DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_B8G8R8A8_UNORM,
+];
+
+/// What the swapchain holds now: the picture last drawn into it.
+#[derive(Clone, Copy)]
+struct Shown {
+    /// Two eyes side by side, each `eye` big; or one picture `eye` big.
+    stereo: bool,
+    eye: (u32, u32),
+    /// The picture's own shape (width over height).
+    aspect: f32,
+}
+
+/// The `larp-vr` thread: the session and its frame loop.
+fn run(
+    prepared: Prepared,
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+) -> Result<(), String> {
+    let Prepared {
+        instance,
+        system,
+        cylinder,
+        max_size,
+        frame,
+    } = prepared;
+    let settings = settings();
+    let xr_error = |what: &'static str| move |e: xr::sys::Result| format!("{what}: {e}");
+    // SAFETY: the device and queue live as long as the session (this
+    // thread holds references); the runtime submits to the queue, which is
+    // free-threaded.
+    let (session, mut waiter, mut stream) = unsafe {
+        instance.create_session::<xr::D3D12>(
+            system,
+            &xr::d3d::SessionCreateInfoD3D12 {
+                device: device.as_raw(),
+                queue: queue.as_raw(),
+            },
+        )
+    }
+    .map_err(xr_error("no session"))?;
+    let offered = session
+        .enumerate_swapchain_formats()
+        .map_err(xr_error("no swapchain formats"))?;
+    let format = FORMATS
+        .iter()
+        .copied()
+        .find(|f| offered.contains(&(f.0 as u32)))
+        .ok_or_else(|| format!("none of the swapchain formats the layer draws ({offered:?})"))?;
+    let local = session
+        .create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)
+        .map_err(xr_error("no room space"))?;
+    let view = session
+        .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
+        .map_err(xr_error("no head space"))?;
+    // The controllers as the title's gamepad.
+    let mut controllers = if pad::wanted() {
+        match pad::Controllers::new(&instance, &session, frame) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                tracing::warn!("VR: controllers are not the gamepad: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let curved = cylinder && settings.curved;
+    let immersive = settings.mode == Mode::Immersive;
+    IMMERSIVE.store(immersive, Ordering::Release);
+    let mut gpu = gpu::Gpu::new(device, queue, format)
+        .map_err(|e| format!("no drawing for the headset: {e}"))?;
+    tracing::info!(format = format.0, curved, mode = ?settings.mode, "VR: session made; put the headset on");
+    println!(
+        "vr             session made ({}): put the headset on{}",
+        if immersive { "immersive" } else { "screen" },
+        if immersive {
+            "; Ctrl+F11 switches to the screen"
+        } else {
+            " (F11 recentres the screen, Ctrl+F11 switches to immersive)"
+        }
+    );
+
+    let mut events = xr::EventDataBuffer::new();
+    let mut running = false;
+    let mut chain: Option<Chain> = None;
+    let mut shown: Option<Shown> = None;
+    let mut drawn = 0u64;
+    // The swapchain is kept two eyes wide, once it has been, for pictures
+    // of this size: depth comes and goes (menus, cut scenes), and a picture
+    // without it is drawn into both halves rather than the swapchain made
+    // again each time.
+    let mut two_wide = (false, (0u32, 0u32));
+    // The immersive drawing, made at its first use (`None` inside: it
+    // could not be), its swapchain, and each eye's size: the runtime's own.
+    let mut immersive_view: Option<Option<view::View>> = None;
+    let mut view_chain: Option<Chain> = None;
+    let eye_size = instance
+        .enumerate_view_configuration_views(system, xr::ViewConfigurationType::PRIMARY_STEREO)
+        .ok()
+        .and_then(|v| {
+            v.first().map(|c| {
+                (
+                    c.recommended_image_rect_width,
+                    c.recommended_image_rect_height,
+                )
+            })
+        })
+        .filter(|s| s.0 > 0 && s.1 > 0)
+        .unwrap_or((2048, 2048));
+    let eye_size = (
+        ((eye_size.0 as f32 * settings.eye_scale) as u32).max(256),
+        ((eye_size.1 as f32 * settings.eye_scale) as u32).max(256),
+    );
+    // Where the screen stands in the room: the head's place and heading
+    // when it was last put in front of it.
+    let mut anchor: Option<xr::Posef> = None;
+    loop {
+        while let Some(event) = instance
+            .poll_event(&mut events)
+            .map_err(xr_error("events"))?
+        {
+            use xr::Event::*;
+            match event {
+                SessionStateChanged(changed) => {
+                    tracing::info!(state = ?changed.state(), "VR: session state");
+                    match changed.state() {
+                        xr::SessionState::READY => {
+                            session
+                                .begin(xr::ViewConfigurationType::PRIMARY_STEREO)
+                                .map_err(xr_error("session not begun"))?;
+                            running = true;
+                            anchor = None;
+                        }
+                        xr::SessionState::STOPPING => {
+                            SHOWING.store(false, Ordering::Release);
+                            session.end().map_err(xr_error("session not ended"))?;
+                            running = false;
+                        }
+                        xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => {
+                            gpu.idle();
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+                InstanceLossPending(_) => {
+                    gpu.idle();
+                    return Ok(());
+                }
+                ReferenceSpaceChangePending(_) => anchor = None,
+                _ => {}
+            }
+        }
+        if !running {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        let state = waiter.wait().map_err(xr_error("frame wait"))?;
+        stream.begin().map_err(xr_error("frame begin"))?;
+        if let Some(c) = controllers.as_mut() {
+            c.sync(&instance, &session);
+        }
+
+        SHOWING.store(state.should_render, Ordering::Release);
+        let time = state.predicted_display_time;
+        if !state.should_render {
+            stream
+                .end(time, xr::EnvironmentBlendMode::OPAQUE, &[])
+                .map_err(xr_error("frame end"))?;
+            continue;
+        }
+        // The head, for the title's camera and the frames' places.
+        let head_now = view.locate(&local, time).ok().filter(|at| {
+            at.location_flags
+                .contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
+        });
+        if let Some(at) = head_now {
+            head::seen(head::Head { pose: at.pose });
+        }
+        match f11_pressed() {
+            Some(F11::Test) => next_test(),
+            Some(F11::Mode) => {
+                let now = !IMMERSIVE.fetch_xor(true, Ordering::AcqRel);
+                // Drawn again with the mode's depth, the screen put in front.
+                drawn = 0;
+                anchor = None;
+                if let Some(Some(v)) = immersive_view.as_mut() {
+                    v.forget();
+                }
+                tracing::info!(immersive = now, "VR: mode switched (Ctrl+F11)");
+                println!(
+                    "vr             {} (Ctrl+F11)",
+                    if now { "immersive" } else { "screen" }
+                );
+            }
+            Some(F11::Recenter) => recenter_soon(),
+            None => {}
+        }
+        let immersive = IMMERSIVE.load(Ordering::Acquire);
+        if RECENTER.swap(false, Ordering::AcqRel) {
+            anchor = None;
+        }
+        if anchor.is_none() {
+            anchor = head_now.map(|at| {
+                head::level(
+                    at.pose,
+                    at.location_flags
+                        .contains(xr::SpaceLocationFlags::POSITION_VALID),
+                )
+            });
+        }
+        sixdof::set_anchor(anchor.map(|a| [a.position.x, a.position.y, a.position.z]));
+        // Immersive, with depth: each eye drawn at its own pose and field of
+        // view, at every headset frame.
+        let deep = held(&PUBLISHED)
+            .clone()
+            .filter(|p| settings.three_d && p.depth.is_some() && p.frame.is_some());
+        if let (true, Some(picture), Some(at)) = (immersive, deep, head_now) {
+            if immersive_view.is_none() {
+                immersive_view = Some(match view::View::new(device, queue, format) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "VR: no immersive drawing; the screen shows instead");
+                        None
+                    }
+                });
+            }
+            if let Some(Some(drawing)) = immersive_view.as_mut() {
+                let located = session
+                    .locate_views(xr::ViewConfigurationType::PRIMARY_STEREO, time, &local)
+                    .ok()
+                    .filter(|(flags, views)| {
+                        flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) && views.len() >= 2
+                    });
+                let size = fit((eye_size.0 * 2, eye_size.1), max_size);
+                let eye = (size.0 / 2, size.1);
+                if view_chain
+                    .as_ref()
+                    .is_none_or(|c| c.size != (eye.0 * 2, eye.1))
+                {
+                    drawing.idle();
+                    let _ = view_chain.take();
+                    view_chain = Some(
+                        Chain::new(&session, format, (eye.0 * 2, eye.1))
+                            .map_err(xr_error("no swapchain"))?,
+                    );
+                    tracing::info!(
+                        eye_width = eye.0,
+                        eye_height = eye.1,
+                        "VR: immersive swapchain made"
+                    );
+                }
+                if let (Some((_, views)), Some(chain), Some(_)) =
+                    (located, view_chain.as_mut(), picture.frame)
+                {
+                    let views = &views[..2];
+                    fov::headset(&[
+                        (views[0].fov.angle_up, views[0].fov.angle_down),
+                        (views[1].fov.angle_up, views[1].fov.angle_down),
+                    ]);
+                    sixdof::set_eyes([0, 1].map(|i| {
+                        let (e, c) = (views[i].pose.position, at.pose.position);
+                        [e.x - c.x, e.y - c.y, e.z - c.z]
+                    }));
+                    let reference = anchor
+                        .filter(|_| settings.six_dof != sixdof::SixDof::Off)
+                        .filter(|_| {
+                            at.location_flags
+                                .contains(xr::SpaceLocationFlags::POSITION_VALID)
+                        })
+                        .map(|a| a.position);
+                    // What each eye is drawn from: its own picture while the
+                    // title draws the eyes in turn and both are recent, else
+                    // the newest for both (rebuilt from its depth).
+                    let own = match held(&EYE_PICTURES).clone() {
+                        [Some(l), Some(r)]
+                            if sixdof::alternating()
+                                && l.frame.is_some()
+                                && r.frame.is_some()
+                                && l.depth.is_some()
+                                && r.depth.is_some()
+                                && picture.serial.saturating_sub(l.serial.min(r.serial)) <= 6 =>
+                        {
+                            Some([l, r])
+                        }
+                        _ => None,
+                    };
+                    // Each draw: a picture, the eyes it draws (and whether
+                    // over what that eye shows already), its slot.
+                    type Draw = (Picture, Vec<(usize, bool)>, usize);
+                    let draws: Vec<Draw> = match own {
+                        Some([l, r]) if settings.stereo == Stereo::Hybrid => {
+                            // The older picture for its own eye first, then
+                            // the newest for its eye and over the other.
+                            let n = usize::from(r.serial > l.serial);
+                            let [newest, older] = if n == 1 { [r, l] } else { [l, r] };
+                            vec![
+                                (older, vec![(1 - n, false)], 1 - n),
+                                (newest, vec![(n, false), (1 - n, true)], n),
+                            ]
+                        }
+                        Some([l, r]) => vec![(l, vec![(0, false)], 0), (r, vec![(1, false)], 1)],
+                        None => vec![(picture.clone(), vec![(0, false), (1, false)], 0)],
+                    };
+                    let index = chain
+                        .swapchain
+                        .acquire_image()
+                        .map_err(xr_error("image not acquired"))?;
+                    chain
+                        .swapchain
+                        .wait_image(xr::Duration::INFINITE)
+                        .map_err(xr_error("image wait"))?;
+                    let mut result = Ok(());
+                    for (shown, which, slot) in &draws {
+                        if which.is_empty() {
+                            continue;
+                        }
+                        let Some(frame) = shown.frame else {
+                            continue;
+                        };
+                        let tagged = frame.head.filter(|_| settings.head_look && frame.head_live);
+                        // Where the frame's camera looked, in the room: the
+                        // head it was turned to (its pitch as the title has
+                        // it), else the head now (the picture fixed to the
+                        // head).
+                        let source = match tagged {
+                            Some(tag) => {
+                                let (heading, pitch) = head::heading_pitch(tag.pose.orientation);
+                                head::from_heading_pitch(
+                                    heading,
+                                    frame.title_pitch.unwrap_or(pitch),
+                                )
+                            }
+                            None => at.pose.orientation,
+                        };
+                        let eyes: Vec<view::Eye> = which
+                            .iter()
+                            .filter_map(|&(e, overlay)| {
+                                let mut made = immersive_eyes(
+                                    &views[e..e + 1],
+                                    source,
+                                    at.pose.position,
+                                    reference,
+                                    settings.six_dof_limit,
+                                    frame.applied,
+                                    settings.depth,
+                                    eye,
+                                )
+                                .pop()?;
+                                made.rect[0] = e as u32 * eye.0;
+                                made.overlay = overlay;
+                                Some(made)
+                            })
+                            .collect();
+                        let tan_y = (frame.fov * 0.5).tan();
+                        let aspect = shown.width as f32 / shown.height.max(1) as f32;
+                        let common = view::Common {
+                            mode: decode_mode(shown.format),
+                            paper_white: crate::hdr::paper_white(),
+                            use_bare: shown.bare.is_some() && !testing(Test::Flattening),
+                            hud_threshold: 0.03,
+                            render: [frame.render[0].max(1) as f32, frame.render[1].max(1) as f32],
+                            near: frame.near,
+                            far: frame.far,
+                            inverted: frame.inverted,
+                            hud_z: settings.hud_distance * settings.depth,
+                            src_tan: [tan_y * aspect, tan_y],
+                            axes: frame.axes.unwrap_or([
+                                [1.0, 0.0, 0.0],
+                                [0.0, 1.0, 0.0],
+                                [0.0, 0.0, 1.0],
+                            ]),
+                            fill: if settings.fill && frame.axes.is_some() {
+                                settings.fill_dim
+                            } else {
+                                0.0
+                            },
+                            picture: [shown.width as f32, shown.height as f32],
+                        };
+                        result = drawing.draw(
+                            shown,
+                            &common,
+                            &chain.images[index as usize],
+                            &eyes,
+                            *slot,
+                        );
+                        if result.is_err() {
+                            break;
+                        }
+                    }
+                    chain
+                        .swapchain
+                        .release_image()
+                        .map_err(xr_error("image not released"))?;
+                    result.map_err(|e| format!("the eyes were not drawn: {e}"))?;
+                    let sub = |x: u32| {
+                        xr::SwapchainSubImage::new()
+                            .swapchain(&chain.swapchain)
+                            .image_array_index(0)
+                            .image_rect(xr::Rect2Di {
+                                offset: xr::Offset2Di { x: x as i32, y: 0 },
+                                extent: xr::Extent2Di {
+                                    width: eye.0 as i32,
+                                    height: eye.1 as i32,
+                                },
+                            })
+                    };
+                    let layer_views = [
+                        xr::CompositionLayerProjectionView::new()
+                            .pose(views[0].pose)
+                            .fov(views[0].fov)
+                            .sub_image(sub(0)),
+                        xr::CompositionLayerProjectionView::new()
+                            .pose(views[1].pose)
+                            .fov(views[1].fov)
+                            .sub_image(sub(eye.0)),
+                    ];
+                    let layer = xr::CompositionLayerProjection::new()
+                        .space(&local)
+                        .views(&layer_views);
+                    stream
+                        .end(time, xr::EnvironmentBlendMode::OPAQUE, &[&layer])
+                        .map_err(xr_error("frame end"))?;
+                    // The screen is drawn again if it comes back.
+                    drawn = 0;
+                    continue;
+                }
+            }
+        }
+        // A new picture: drawn into the swapchain.
+        let picture = held(&PUBLISHED).clone();
+        if let Some(picture) = picture.filter(|p| p.serial != drawn) {
+            let stereo = settings.three_d && picture.depth.is_some() && picture.frame.is_some();
+            if immersive && !stereo {
+                static SAID: AtomicBool = AtomicBool::new(false);
+                said_once(&SAID, || {
+                    tracing::warn!(
+                        "VR: immersive mode needs the title's depth; the flat screen shows until it comes (said once)"
+                    )
+                });
+            }
+            if two_wide.1 != (picture.width, picture.height) {
+                two_wide = (false, (picture.width, picture.height));
+            }
+            two_wide.0 |= stereo;
+            let two = two_wide.0;
+            let whole = if two {
+                (picture.width * 2, picture.height)
+            } else {
+                (picture.width, picture.height)
+            };
+            let size = fit(whole, max_size);
+            let eye = if two { (size.0 / 2, size.1) } else { size };
+            let size = if two { (eye.0 * 2, eye.1) } else { eye };
+            if chain.as_ref().is_none_or(|c| c.size != size) {
+                gpu.idle();
+                shown = None;
+                drop(chain.take());
+                chain = Some(Chain::new(&session, format, size).map_err(xr_error("no swapchain"))?);
+                tracing::info!(
+                    width = size.0,
+                    height = size.1,
+                    two_eyes = two,
+                    "VR: swapchain made"
+                );
+            }
+            if let Some(chain) = chain.as_mut() {
+                let draws = draws(&picture, stereo, two, eye, settings);
+                let index = chain
+                    .swapchain
+                    .acquire_image()
+                    .map_err(xr_error("image not acquired"))?;
+                chain
+                    .swapchain
+                    .wait_image(xr::Duration::INFINITE)
+                    .map_err(xr_error("image wait"))?;
+                let result = gpu.draw(&picture, &chain.images[index as usize], &draws);
+                chain
+                    .swapchain
+                    .release_image()
+                    .map_err(xr_error("image not released"))?;
+                result.map_err(|e| format!("the picture was not drawn: {e}"))?;
+                drawn = picture.serial;
+                shown = Some(Shown {
+                    stereo: two,
+                    eye,
+                    aspect: picture.width as f32 / picture.height.max(1) as f32,
+                });
+            }
+        }
+        let (Some(chain), Some(shown)) = (chain.as_ref(), shown) else {
+            stream
+                .end(time, xr::EnvironmentBlendMode::OPAQUE, &[])
+                .map_err(xr_error("frame end"))?;
+            continue;
+        };
+        let rect = |x: u32| xr::Rect2Di {
+            offset: xr::Offset2Di { x: x as i32, y: 0 },
+            extent: xr::Extent2Di {
+                width: shown.eye.0 as i32,
+                height: shown.eye.1 as i32,
+            },
+        };
+        let sub = |x: u32| {
+            xr::SwapchainSubImage::new()
+                .swapchain(&chain.swapchain)
+                .image_array_index(0)
+                .image_rect(rect(x))
+        };
+        // The screen: one picture for both eyes, or each eye its own.
+        let (space, center) = match anchor.filter(|_| !settings.follow) {
+            Some(anchor) => (&local, anchor),
+            None => (&view, xr::Posef::IDENTITY),
+        };
+        let center = head::moved(center, [0.0, settings.height, 0.0]);
+        let eyes: &[(xr::EyeVisibility, u32)] = if shown.stereo {
+            &[
+                (xr::EyeVisibility::LEFT, 0),
+                (xr::EyeVisibility::RIGHT, shown.eye.0),
+            ]
+        } else {
+            &[(xr::EyeVisibility::BOTH, 0)]
+        };
+        if curved {
+            let angle = (settings.width / settings.distance).min(std::f32::consts::PI * 1.5);
+            let layers: Vec<_> = eyes
+                .iter()
+                .map(|&(eye, x)| {
+                    xr::CompositionLayerCylinderKHR::new()
+                        .space(space)
+                        .eye_visibility(eye)
+                        .sub_image(sub(x))
+                        .pose(center)
+                        .radius(settings.distance)
+                        .central_angle(angle)
+                        .aspect_ratio(shown.aspect)
+                })
+                .collect();
+            let refs: Vec<&xr::CompositionLayerBase<'_, xr::D3D12>> =
+                layers.iter().map(|l| &**l).collect();
+            stream
+                .end(time, xr::EnvironmentBlendMode::OPAQUE, &refs)
+                .map_err(xr_error("frame end"))?;
+        } else {
+            let layers: Vec<_> = eyes
+                .iter()
+                .map(|&(eye, x)| {
+                    xr::CompositionLayerQuad::new()
+                        .space(space)
+                        .eye_visibility(eye)
+                        .sub_image(sub(x))
+                        .pose(head::moved(center, [0.0, 0.0, -settings.distance]))
+                        .size(xr::Extent2Df {
+                            width: settings.width,
+                            height: settings.width / shown.aspect,
+                        })
+                })
+                .collect();
+            let refs: Vec<&xr::CompositionLayerBase<'_, xr::D3D12>> =
+                layers.iter().map(|l| &**l).collect();
+            stream
+                .end(time, xr::EnvironmentBlendMode::OPAQUE, &refs)
+                .map_err(xr_error("frame end"))?;
+        }
+    }
+}
+
+/// The draws of a picture: one flat, the two eyes side by side, each `eye`
+/// big, or (`two` without `stereo`) the flat picture in both halves.
+fn draws(
+    picture: &Picture,
+    stereo: bool,
+    two: bool,
+    eye: (u32, u32),
+    settings: &Settings,
+) -> Vec<gpu::Draw> {
+    let mut params = gpu::Params {
+        mode: decode_mode(picture.format),
+        paper_white: crate::hdr::paper_white(),
+        out_width: eye.0 as f32,
+        hud_threshold: 0.03,
+        ..Default::default()
+    };
+    let (Some(frame), true) = (picture.frame, stereo) else {
+        let halves: &[u32] = if two { &[0, eye.0] } else { &[0] };
+        return halves
+            .iter()
+            .map(|&x| gpu::Draw {
+                rect: [x, 0, eye.0, eye.1],
+                eye: false,
+                params,
+            })
+            .collect();
+    };
+    let width = eye.0 as f32;
+    let b = settings.strength * 0.015 * width;
+    let (a, umin, umax, hud) = (b * settings.convergence, -b, 0.06 * width, 0.0);
+    params.a_px = a;
+    params.b_px = b;
+    params.umin_px = umin;
+    params.umax_px = umax.max(umin + 1.0);
+    params.u_hud_px = hud;
+    params.near = frame.near;
+    params.far = frame.far;
+    params.inverted = u32::from(frame.inverted);
+    params.use_bare = u32::from(picture.bare.is_some() && !testing(Test::Flattening));
+    params.render_w = frame.render[0].max(1) as f32;
+    params.render_h = frame.render[1].max(1) as f32;
+    let left = gpu::Params {
+        eye_sign: 1.0,
+        ..params
+    };
+    let right = gpu::Params {
+        eye_sign: -1.0,
+        ..params
+    };
+    vec![
+        gpu::Draw {
+            rect: [0, 0, eye.0, eye.1],
+            eye: true,
+            params: left,
+        },
+        gpu::Draw {
+            rect: [eye.0, 0, eye.0, eye.1],
+            eye: true,
+            params: right,
+        },
+    ]
+}
+
+/// How the shaders read a picture of `format`: sRGB (0), scRGB (1) or
+/// HDR10 (2).
+fn decode_mode(format: DXGI_FORMAT) -> u32 {
+    if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        1
+    } else if format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active() {
+        2
+    } else {
+        0
+    }
+}
+
+/// The two eyes of the immersive drawing, each `eye` big side by side,
+/// from the headset's located `views` (in the room): their turn relative
+/// to the frame's camera (which looked along `source`), and their place
+/// relative to it: the eye's offset from the head (`center`), plus, with
+/// a `reference` (6DoF), the head's from where it was then, at most
+/// `limit` metres; all times `scale` (`LARP_VR_DEPTH`).
+#[allow(clippy::too_many_arguments)]
+fn immersive_eyes(
+    views: &[xr::View],
+    source: xr::Quaternionf,
+    center: xr::Vector3f,
+    reference: Option<xr::Vector3f>,
+    limit: f32,
+    applied: [f32; 3],
+    scale: f32,
+    eye: (u32, u32),
+) -> Vec<view::Eye> {
+    let back = head::conj(source);
+    // From where the head was at the recentre, less what the title's camera
+    // was already moved by for the picture.
+    let v = reference.map_or([0.0; 3], |r| {
+        sixdof::clamp([center.x - r.x, center.y - r.y, center.z - r.z], limit)
+    });
+    let lean = [v[0] - applied[0], v[1] - applied[1], v[2] - applied[2]];
+    views
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let p = v.pose.position;
+            let offset = [
+                p.x - center.x + lean[0],
+                p.y - center.y + lean[1],
+                p.z - center.z + lean[2],
+            ];
+            view::Eye {
+                rect: [i as u32 * eye.0, 0, eye.0, eye.1],
+                tan: [
+                    v.fov.angle_left.tan(),
+                    v.fov.angle_right.tan(),
+                    v.fov.angle_up.tan(),
+                    v.fov.angle_down.tan(),
+                ],
+                rows: head::rows(head::mul(back, v.pose.orientation)),
+                origin: head::rotate(back, offset).map(|c| c * scale),
+                overlay: false,
+            }
+        })
+        .collect()
+}
+
+/// F11 went down since the last look, while a window of this process has
+/// the keyboard: `Some(true)` with Ctrl held.
+/// What a press of F11 asks for.
+enum F11 {
+    /// F11: recentre (after the countdown).
+    Recenter,
+    /// Ctrl+F11: the other mode.
+    Mode,
+    /// Shift+F11: the next test ([`next_test`]).
+    Test,
+}
+
+fn f11_pressed() -> Option<F11> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    static HELD: AtomicBool = AtomicBool::new(false);
+    // SAFETY: plain queries.
+    let (down, ours, ctrl, shift) = unsafe {
+        let down = GetAsyncKeyState(0x7A /* VK_F11 */) as u16 & 0x8000 != 0;
+        let ctrl = GetAsyncKeyState(0x11 /* VK_CONTROL */) as u16 & 0x8000 != 0;
+        let shift = GetAsyncKeyState(0x10 /* VK_SHIFT */) as u16 & 0x8000 != 0;
+        let mut process = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut process));
+        (
+            down,
+            process == windows::Win32::System::Threading::GetCurrentProcessId(),
+            ctrl,
+            shift,
+        )
+    };
+    let was = HELD.swap(down, Ordering::Relaxed);
+    (down && !was && ours).then_some(if ctrl {
+        F11::Mode
+    } else if shift {
+        F11::Test
+    } else {
+        F11::Recenter
+    })
+}
+
+/// What larp's changes to the game's drawing a test (Shift+F11) leaves out,
+/// to find which one shows something: the camera moved by the head's place,
+/// the widened field of view, the interface's flattening in `immersive`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Test {
+    Camera,
+    Fov,
+    Flattening,
+}
+
+/// The test now: 0 none, then each of [`Test`] alone, then all of them.
+static TEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const TESTS: [&str; 5] = [
+    "off: everything on",
+    "camera 6DoF off (the game's camera stays put)",
+    "game's own field of view",
+    "interface flattening off",
+    "all three off",
+];
+
+/// Whether the test now leaves `what` out.
+pub(crate) fn testing(what: Test) -> bool {
+    match TEST.load(Ordering::Relaxed) {
+        1 => what == Test::Camera,
+        2 => what == Test::Fov,
+        3 => what == Test::Flattening,
+        4 => true,
+        _ => false,
+    }
+}
+
+fn next_test() {
+    let n = (TEST.load(Ordering::Relaxed) + 1) % TESTS.len() as u32;
+    TEST.store(n, Ordering::Relaxed);
+    tracing::info!(test = TESTS[n as usize], "VR: test (Shift+F11)");
+    println!("vr             test {n}: {} (Shift+F11)", TESTS[n as usize]);
+}
+
+
+/// `size` scaled down, keeping its shape, to fit `max` (a runtime's
+/// limits); the width kept even, for two eyes side by side.
+fn fit(size: (u32, u32), max: (u32, u32)) -> (u32, u32) {
+    let (w, h) = (size.0.max(2), size.1.max(1));
+    let (mw, mh) = (max.0.max(2), max.1.max(1));
+    if w <= mw && h <= mh {
+        return (w & !1, h);
+    }
+    let scale = (mw as f64 / w as f64).min(mh as f64 / h as f64);
+    (
+        (((w as f64 * scale) as u32) & !1).max(2),
+        ((h as f64 * scale) as u32).max(1),
+    )
+}
+
+/// The session's swapchain and its images.
+struct Chain {
+    swapchain: xr::Swapchain<xr::D3D12>,
+    images: Vec<ID3D12Resource>,
+    size: (u32, u32),
+}
+
+impl Chain {
+    fn new(
+        session: &xr::Session<xr::D3D12>,
+        format: DXGI_FORMAT,
+        size: (u32, u32),
+    ) -> xr::Result<Chain> {
+        let swapchain = session.create_swapchain(&xr::SwapchainCreateInfo {
+            create_flags: xr::SwapchainCreateFlags::EMPTY,
+            usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT
+                | xr::SwapchainUsageFlags::SAMPLED,
+            format: format.0 as u32,
+            sample_count: 1,
+            width: size.0,
+            height: size.1,
+            face_count: 1,
+            array_size: 1,
+            mip_count: 1,
+        })?;
+        let images = swapchain
+            .enumerate_images()?
+            .into_iter()
+            // SAFETY: the runtime's live images, which the swapchain owns;
+            // the clone holds a reference of ours.
+            .filter_map(|raw| unsafe { ID3D12Resource::from_raw_borrowed(&raw) }.cloned())
+            .collect();
+        Ok(Chain {
+            swapchain,
+            images,
+            size,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn immersive_eyes_sit_where_the_head_is_from_the_camera() {
+        let fov = xr::Fovf {
+            angle_left: -0.8,
+            angle_right: 0.7,
+            angle_up: 0.75,
+            angle_down: -0.85,
+        };
+        let turned = head::from_heading_pitch(0.5, 0.0);
+        let at = |x: f32| xr::View {
+            pose: xr::Posef {
+                orientation: turned,
+                position: xr::Vector3f { x, y: 1.6, z: 0.0 },
+            },
+            fov,
+        };
+        let views = [at(-0.032), at(0.032)];
+        let center = xr::Vector3f {
+            x: 0.0,
+            y: 1.6,
+            z: 0.0,
+        };
+        // The camera looked where the head looks: no turn, the eyes half an
+        // eye-distance to each side, scaled.
+        let eyes = immersive_eyes(&views, turned, center, None, 0.5, [0.0; 3], 2.0, (100, 80));
+        assert_eq!(eyes[1].rect, [100, 0, 100, 80]);
+        for r in 0..3 {
+            for c in 0..3 {
+                assert!((eyes[0].rows[r][c] - if r == c { 1.0 } else { 0.0 }).abs() < 1e-5);
+            }
+        }
+        assert!((eyes[0].tan[0] - (-0.8f32).tan()).abs() < 1e-6);
+        // In the camera's own axes (turned 0.5 rad): along its x only.
+        let along = head::rotate(head::conj(turned), [0.064, 0.0, 0.0]);
+        assert!((eyes[1].origin[0] - eyes[0].origin[0] - along[0] * 2.0).abs() < 1e-4);
+        assert!(eyes[0].origin[1].abs() < 1e-5);
+        // Leaning 2 m from where the head was: held to the limit.
+        let reference = xr::Vector3f {
+            x: -2.0,
+            y: 1.6,
+            z: 0.0,
+        };
+        let eyes = immersive_eyes(
+            &views,
+            head::from_heading_pitch(0.0, 0.0),
+            center,
+            Some(reference),
+            0.5,
+            [0.0; 3],
+            1.0,
+            (100, 80),
+        );
+        let mid = (eyes[0].origin[0] + eyes[1].origin[0]) * 0.5;
+        assert!((mid - 0.5).abs() < 1e-4, "{mid}");
+        // The title's camera already moved 0.3 of it: the eyes only the rest.
+        let eyes = immersive_eyes(
+            &views,
+            head::from_heading_pitch(0.0, 0.0),
+            center,
+            Some(reference),
+            0.5,
+            [0.3, 0.0, 0.0],
+            1.0,
+            (100, 80),
+        );
+        let mid = (eyes[0].origin[0] + eyes[1].origin[0]) * 0.5;
+        assert!((mid - 0.2).abs() < 1e-4, "{mid}");
+    }
+
+    #[test]
+    fn fit_keeps_the_shape_within_the_limits() {
+        assert_eq!(fit((1920, 1080), (4096, 4096)), (1920, 1080));
+        assert_eq!(fit((7680, 4320), (4096, 4096)), (4096, 2304));
+        assert_eq!(fit((3840, 2160), (2048, 4096)), (2048, 1152));
+        // Two 1080p eyes side by side, in a runtime limited to 2880 wide.
+        let (w, h) = fit((3840, 1080), (2880, 4096));
+        assert_eq!(w % 2, 0);
+        assert_eq!((w, h), (2880, 810));
+    }
+
+    #[test]
+    fn readable_formats_for_depth_and_colour() {
+        assert_eq!(
+            depth_formats(DXGI_FORMAT_D32_FLOAT),
+            Some((DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT))
+        );
+        assert_eq!(
+            depth_formats(DXGI_FORMAT_R24G8_TYPELESS),
+            Some((
+                DXGI_FORMAT_R24G8_TYPELESS,
+                DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+            ))
+        );
+        assert_eq!(depth_formats(DXGI_FORMAT_R8G8B8A8_UNORM), None);
+        assert_eq!(
+            colour_formats(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
+            Some((DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM))
+        );
+        assert_eq!(
+            colour_formats(DXGI_FORMAT_R10G10B10A2_UNORM),
+            Some((
+                DXGI_FORMAT_R10G10B10A2_TYPELESS,
+                DXGI_FORMAT_R10G10B10A2_UNORM
+            ))
+        );
+    }
+
+    #[test]
+    fn eyes_shift_near_points_towards_the_nose_side_and_far_ones_apart() {
+        // A screen picture: 1920 wide eyes, convergence 5, strength 1.
+        let b = 0.015 * 1920.0;
+        let a = b * 5.0;
+        let shift = |z: f32| a / z - b;
+        assert!(
+            shift(5.0).abs() < 1e-3,
+            "at the convergence distance: in the screen's plane"
+        );
+        assert!(shift(2.0) > 0.0, "nearer: crossed, in front of the screen");
+        assert!(
+            shift(1e9) < 0.0 && (shift(1e9) + b).abs() < 1e-3,
+            "far: uncrossed by b"
+        );
+    }
+}
