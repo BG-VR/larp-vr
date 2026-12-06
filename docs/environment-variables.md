@@ -83,7 +83,11 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_VR_3D_STRENGTH` | `0..3` | `1` | `screen` mode: how much depth (1 = up to 3% of the screen width between the eyes for far scenery). |
 | `LARP_VR_CONVERGENCE` | game metres, `0.5..100` | `5` | `screen` mode: what distance in the game sits in the screen's plane; nearer pops out, farther goes behind. |
 | `LARP_VR_DEPTH` | `0.1..4` | `1` | `immersive` mode: depth times true scale; more makes the world feel smaller and nearer. |
-| `LARP_VR_HUD_DISTANCE` | metres, `0.5..50` | `2.5` | `immersive` mode: how far away the HUD floats. |
+| `LARP_VR_HUD` | `panel`, `world` | `panel` | `immersive` mode: the HUD at the screen's edges and corners, and whole menus, on a floating see-through panel, markers left on the scene (`panel`); or all of it left in the scene (`world`). |
+| `LARP_VR_HUD_FOLLOW` | `room`, `lazy`, `head` | `room` | `immersive` mode, panel: fixed, level, where you faced at the last `F11` (`room`); stays put until you turn well away, then glides back in front (`lazy`); fixed to the head (`head`). |
+| `LARP_VR_HUD_DISTANCE` | metres, `0.5..50` | `1.5` | `immersive` mode: how far away the HUD floats. |
+| `LARP_VR_HUD_WIDTH` | metres, `0.2..20` | `1.3` | `immersive` mode, panel: its width. |
+| `LARP_VR_HUD_HEIGHT` | metres, `-2..2` | `-0.1` | `immersive` mode, panel: up (+) or down (-) from eye level. |
 | `LARP_VR_HEAD_LOOK` | `0`, `1` | `1` | `immersive` mode: your head turns the game's camera (heading and pitch, one to one). `0` keeps the camera on the stick / mouse only. |
 | `LARP_VR_FOV` | `auto`, `game`, degrees `40..140` | `auto` | `immersive` mode: the game camera's own vertical field of view, widened to the headset's (`auto`, plus 10 degrees) or to these degrees, while `immersive` is shown (build 1.0.2.1). `game` keeps the game's. |
 | `LARP_VR_6DOF` | `1`, `picture`, `0` | `1` | `immersive` mode: head position (leaning, ducking) moves the game's own camera (`1`, build 1.0.2.1) or the view rebuilt from the picture (`picture`). |
