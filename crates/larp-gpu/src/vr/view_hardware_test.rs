@@ -247,6 +247,7 @@ fn the_eyes_see_the_picture_from_where_they_are() {
         height: H,
         format,
         bare: None,
+        interface: None,
         depth: Some(DepthView {
             texture: depth_texture,
             view_format: DXGI_FORMAT_R32_FLOAT,
@@ -269,6 +270,8 @@ fn the_eyes_see_the_picture_from_where_they_are() {
         axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         fill: 0.0,
         picture: [W as f32, H as f32],
+        hud_apart: false,
+        has_ui: false,
     };
     let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let eye = |rows, origin| Eye {
@@ -281,7 +284,7 @@ fn the_eyes_see_the_picture_from_where_they_are() {
     let mut view = View::new(&g.device, &g.queue, format).unwrap();
     let mut draw = |e: Eye| {
         let out = target(&g, format);
-        view.draw(&picture, &common, &out, &[e], 0).unwrap();
+        view.draw(&picture, &common, &out, &[e], 0, None).unwrap();
         view.idle();
         read(&g, &out)
     };
@@ -372,6 +375,7 @@ fn what_was_seen_fills_where_the_picture_does_not_reach() {
         height: H,
         format,
         bare: None,
+        interface: None,
         depth: Some(DepthView {
             texture: depth_texture.clone(),
             view_format: DXGI_FORMAT_R32_FLOAT,
@@ -394,6 +398,8 @@ fn what_was_seen_fills_where_the_picture_does_not_reach() {
         axes,
         fill: 0.6,
         picture: [W as f32, H as f32],
+        hud_apart: false,
+        has_ui: false,
     };
     let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let eye = |rows| Eye {
@@ -406,7 +412,7 @@ fn what_was_seen_fills_where_the_picture_does_not_reach() {
     let mut view = View::new(&g.device, &g.queue, format).unwrap();
     let mut draw = |p: &Picture, c: &Common, e: Eye| {
         let out = target(&g, format);
-        view.draw(p, c, &out, &[e], 0).unwrap();
+        view.draw(p, c, &out, &[e], 0, None).unwrap();
         view.idle();
         read(&g, &out)
     };
@@ -467,6 +473,7 @@ fn an_overlay_leaves_what_its_picture_does_not_truly_show() {
         height: H,
         format,
         bare: None,
+        interface: None,
         depth: Some(DepthView {
             texture: depth_texture,
             view_format: DXGI_FORMAT_R32_FLOAT,
@@ -489,6 +496,8 @@ fn an_overlay_leaves_what_its_picture_does_not_truly_show() {
         axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         fill: 0.0,
         picture: [W as f32, H as f32],
+        hud_apart: false,
+        has_ui: false,
     };
     // An eye half a metre right of the camera: the near red moves left
     // 8 px, the far green under 1, and between them is what the picture
@@ -510,7 +519,7 @@ fn an_overlay_leaves_what_its_picture_does_not_truly_show() {
             format,
             &[([0.0, 0.0, 1.0, 1.0], rect(0, 0, W, H))],
         );
-        view.draw(&picture, &common, &out, &[eye(overlay)], 0)
+        view.draw(&picture, &common, &out, &[eye(overlay)], 0, None)
             .unwrap();
         view.idle();
         read(&g, &out)
@@ -585,6 +594,7 @@ fn a_floor_seen_from_beside_the_camera_has_no_seams() {
         height: PH,
         format,
         bare: None,
+        interface: None,
         depth: Some(DepthView {
             texture: depth_texture,
             view_format: DXGI_FORMAT_R32_FLOAT,
@@ -606,6 +616,8 @@ fn a_floor_seen_from_beside_the_camera_has_no_seams() {
         axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         fill: 0.0,
         picture: [PW as f32, PH as f32],
+        hud_apart: false,
+        has_ui: false,
     };
     let origin = [0.032f32, 0.01, 0.01];
     let eye = Eye {
@@ -617,7 +629,7 @@ fn a_floor_seen_from_beside_the_camera_has_no_seams() {
     };
     let mut view = View::new(&g.device, &g.queue, format).unwrap();
     let out = committed(&g.device, (PW, PH), format).unwrap();
-    view.draw(&picture, &common, &out, &[eye], 0).unwrap();
+    view.draw(&picture, &common, &out, &[eye], 0, None).unwrap();
     view.idle();
     let seen = read_sized(&g, &out, PW, PH, format);
     // Each pixel against where its ray truly lands on the floor or wall.
@@ -713,6 +725,7 @@ fn the_gap_beside_a_near_post_shows_what_is_behind_it() {
         height: H,
         format,
         bare: None,
+        interface: None,
         depth: Some(DepthView {
             texture: depth_texture,
             view_format: DXGI_FORMAT_R32_FLOAT,
@@ -735,6 +748,8 @@ fn the_gap_beside_a_near_post_shows_what_is_behind_it() {
         axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         fill: 0.0,
         picture: [W as f32, H as f32],
+        hud_apart: false,
+        has_ui: false,
     };
     let mut view = View::new(&g.device, &g.queue, format).unwrap();
     let out = target(&g, format);
@@ -745,7 +760,7 @@ fn the_gap_beside_a_near_post_shows_what_is_behind_it() {
         origin: [0.1, 0.0, 0.0],
         overlay: false,
     };
-    view.draw(&picture, &common, &out, &[eye], 0).unwrap();
+    view.draw(&picture, &common, &out, &[eye], 0, None).unwrap();
     view.idle();
     let seen = row(&read(&g, &out), H / 2);
     // The post moves left by 0.1 / 0.5 of a unit of tangent (6.4 px), the
@@ -805,6 +820,7 @@ fn far_edges_against_the_sky_stay_where_they_are() {
         height: H,
         format,
         bare: None,
+        interface: None,
         depth: Some(DepthView {
             texture: depth_texture,
             view_format: DXGI_FORMAT_R32_FLOAT,
@@ -827,6 +843,8 @@ fn far_edges_against_the_sky_stay_where_they_are() {
         axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         fill: 0.0,
         picture: [W as f32, H as f32],
+        hud_apart: false,
+        has_ui: false,
     };
     let mut view = View::new(&g.device, &g.queue, format).unwrap();
     for origin in [[0.032, 0.0, 0.0], [-0.032, 0.01, 0.0], [0.05, 0.02, 0.03]] {
@@ -838,7 +856,7 @@ fn far_edges_against_the_sky_stay_where_they_are() {
             origin,
             overlay: false,
         };
-        view.draw(&picture, &common, &out, &[eye], 0).unwrap();
+        view.draw(&picture, &common, &out, &[eye], 0, None).unwrap();
         view.idle();
         let pixels = read(&g, &out);
         let want = format!(
@@ -902,6 +920,7 @@ fn the_distances_follow_the_pictures_edges() {
         height: H,
         format,
         bare: None,
+        interface: None,
         depth: Some(DepthView {
             texture: depth_texture,
             view_format: DXGI_FORMAT_R32_FLOAT,
@@ -924,6 +943,8 @@ fn the_distances_follow_the_pictures_edges() {
         axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         fill: 0.0,
         picture: [W as f32, H as f32],
+        hud_apart: false,
+        has_ui: false,
     };
     let mut view = View::new(&g.device, &g.queue, format).unwrap();
     let out = target(&g, format);
@@ -934,7 +955,7 @@ fn the_distances_follow_the_pictures_edges() {
         origin: [0.0; 3],
         overlay: false,
     };
-    view.draw(&picture, &common, &out, &[eye], 0).unwrap();
+    view.draw(&picture, &common, &out, &[eye], 0, None).unwrap();
     view.idle();
     let zmap = view.zmap[0].clone().unwrap().0;
     let distances: Vec<f32> = read_sized(&g, &zmap, W, H, DXGI_FORMAT_R32_FLOAT)
@@ -956,4 +977,173 @@ fn the_distances_follow_the_pictures_edges() {
         (at(20) - 10.0).abs() < 0.5 && (at(45) - 10.0).abs() < 0.5,
         "{shown}"
     );
+}
+
+/// A picture over a grey scene (`bare_rects` painted over it first, then
+/// `rects` for the picture), with the title's interface texture if
+/// `ui_rects` is some, drawn with the interface apart: the panel and the
+/// scene, as an eye where the camera was sees it.
+fn panel_and_scene(
+    bare_rects: &[([f32; 4], RECT)],
+    rects: &[([f32; 4], RECT)],
+    ui_rects: Option<&[([f32; 4], RECT)]>,
+) -> Option<(Vec<[u8; 4]>, Vec<[u8; 4]>)> {
+    let g = gpu()?;
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let grey = ([0.5, 0.5, 0.5, 1.0], rect(0, 0, W, H));
+    let bare_texture = target(&g, format);
+    let mut under = vec![grey];
+    under.extend_from_slice(bare_rects);
+    paint(&g, &bare_texture, format, &under);
+    let picture_texture = target(&g, format);
+    let mut over = under.clone();
+    over.extend_from_slice(rects);
+    paint(&g, &picture_texture, format, &over);
+    let interface = ui_rects.map(|ui_rects| {
+        let texture = target(&g, format);
+        let mut all = vec![([0.0, 0.0, 0.0, 0.0], rect(0, 0, W, H))];
+        all.extend_from_slice(ui_rects);
+        paint(&g, &texture, format, &all);
+        (texture, format)
+    });
+    let depth_texture = target(&g, DXGI_FORMAT_R32_FLOAT);
+    paint(
+        &g,
+        &depth_texture,
+        DXGI_FORMAT_R32_FLOAT,
+        &[([0.01, 0.0, 0.0, 0.0], rect(0, 0, W, H))],
+    );
+    let picture = Picture {
+        texture: picture_texture,
+        width: W,
+        height: H,
+        format,
+        bare: Some(bare_texture),
+        interface,
+        depth: Some(DepthView {
+            texture: depth_texture,
+            view_format: DXGI_FORMAT_R32_FLOAT,
+        }),
+        frame: None,
+        serial: 1,
+    };
+    let src_tan = [1.0, 0.5];
+    let common = Common {
+        mode: 0,
+        paper_white: 200.0,
+        use_bare: true,
+        hud_threshold: 0.03,
+        render: [W as f32, H as f32],
+        near: 0.1,
+        far: 1e9,
+        inverted: true,
+        hud_z: 2.5,
+        src_tan,
+        axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        fill: 0.0,
+        picture: [W as f32, H as f32],
+        hud_apart: true,
+        has_ui: false,
+    };
+    let eye = Eye {
+        rect: [0, 0, W, H],
+        tan: [-src_tan[0], src_tan[0], src_tan[1], -src_tan[1]],
+        rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        origin: [0.0, 0.0, 0.0],
+        overlay: false,
+    };
+    let mut view = View::new(&g.device, &g.queue, format).unwrap();
+    let out = target(&g, format);
+    let panel = target(&g, format);
+    view.draw(&picture, &common, &out, &[eye], 0, Some((&panel, (W, H))))
+        .unwrap();
+    view.idle();
+    Some((read(&g, &panel), read(&g, &out)))
+}
+
+fn near(p: [u8; 4], want: [u8; 4]) -> bool {
+    p.iter().zip(want).all(|(&a, b)| a.abs_diff(b) <= 4)
+}
+
+fn pixel(pixels: &[[u8; 4]], x: u32, y: u32) -> [u8; 4] {
+    pixels[(y * W + x) as usize]
+}
+
+/// Grey, linear 0.5 in sRGB.
+const GREY: [u8; 4] = [55, 55, 55, 255];
+const CLEAR: [u8; 4] = [0, 0, 0, 0];
+
+#[test]
+#[ignore = "requires a D3D12 GPU"]
+fn the_corners_go_to_the_panel_and_marks_on_the_world_stay() {
+    // Opaque white in the top left corner, half-clear black in the bottom
+    // left, a white mark in the middle.
+    let Some((hud, scene)) = panel_and_scene(
+        &[],
+        &[
+            ([1.0, 1.0, 1.0, 1.0], rect(0, 0, 8, 4)),
+            ([0.25, 0.25, 0.25, 1.0], rect(0, 28, 10, 32)),
+            ([1.0, 1.0, 1.0, 1.0], rect(28, 12, 36, 20)),
+        ],
+        None,
+    ) else {
+        return;
+    };
+    for (x, y, want) in [
+        (4, 2, [255, 255, 255, 255]),
+        (5, 30, [0, 0, 0, 128]),
+        (32, 16, CLEAR),
+        (20, 16, CLEAR),
+    ] {
+        let p = pixel(&hud, x, y);
+        assert!(near(p, want), "panel at {x},{y}: {p:?}, not {want:?}");
+    }
+    for (x, y, want) in [
+        (4, 2, GREY),
+        (5, 30, GREY),
+        (32, 16, [255, 255, 255, 255]),
+        (20, 16, GREY),
+    ] {
+        let p = pixel(&scene, x, y);
+        assert!(near(p, want), "scene at {x},{y}: {p:?}, not {want:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires a D3D12 GPU"]
+fn a_menu_over_the_middle_goes_to_the_panel_whole() {
+    let Some((hud, scene)) =
+        panel_and_scene(&[], &[([0.25, 0.25, 0.25, 1.0], rect(8, 4, 56, 28))], None)
+    else {
+        return;
+    };
+    let p = pixel(&hud, 32, 16);
+    assert!(near(p, [0, 0, 0, 128]), "panel: {p:?}");
+    let p = pixel(&scene, 32, 16);
+    assert!(near(p, GREY), "scene: {p:?}");
+}
+
+#[test]
+#[ignore = "requires a D3D12 GPU"]
+fn the_titles_interface_texture_fills_what_the_picture_cannot_show() {
+    // White text over white sky at the left edge: the picture is the same
+    // with and without it, but the title's interface texture has it. At the
+    // right edge, something white the interface texture lacks: from the
+    // picture.
+    let Some((hud, _)) = panel_and_scene(
+        &[([1.0, 1.0, 1.0, 1.0], rect(0, 0, 8, H))],
+        &[([1.0, 1.0, 1.0, 1.0], rect(56, 0, 64, 8))],
+        Some(&[([1.0, 1.0, 1.0, 1.0], rect(0, 8, 8, 16))]),
+    ) else {
+        return;
+    };
+    for (x, y, want) in [
+        (4, 12, [255, 255, 255, 255]),
+        (4, 24, CLEAR),
+        (60, 4, [255, 255, 255, 255]),
+        (60, 20, CLEAR),
+    ] {
+        let p = pixel(&hud, x, y);
+        assert!(near(p, want), "panel at {x},{y}: {p:?}, not {want:?}");
+    }
 }

@@ -2036,7 +2036,7 @@ pub(crate) fn present(
     // since its last present, if any, is it (`crate::hudless`). Consumed
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
-    let hudless = crate::hudless::presented(&shown.texture);
+    let hudless = crate::hudless::presented(&shown.texture).map(|h| h.bare);
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.

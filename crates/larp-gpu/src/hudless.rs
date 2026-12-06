@@ -69,6 +69,17 @@ struct Copied {
     /// The host texture copied (its address).
     target: usize,
     texture: ID3D12Resource,
+    /// For VR (`crate::vr::interface_wanted`): the texture the composite
+    /// blends over the frame, the interface alone, copied there too.
+    interface: Option<ID3D12Resource>,
+}
+
+/// What a present takes from its frame's interface composite: the colour
+/// without the interface, and (for VR) the interface alone, as the
+/// composite blends it (premultiplied: `ONE`, `INV_SRC_ALPHA`).
+pub(crate) struct Hudless {
+    pub(crate) bare: ID3D12Resource,
+    pub(crate) interface: Option<ID3D12Resource>,
 }
 
 /// The copies recorded in lists not submitted yet, and those submitted and
@@ -86,6 +97,8 @@ struct HudlessTextures {
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
+/// The same, for the copies of the interface alone.
+static HUD_INTERFACE_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
 
 // Since the last line about it (every ten seconds): copies recorded,
 // presents tagged with one, presents with frame generation on that had
@@ -120,7 +133,16 @@ pub(crate) const CARD_COPY: &str =
 /// each with their shader hashes: the interface is in the copy if one of
 /// them draws it before the composite, and the hashes say whether the
 /// composite's are [`INTERFACE_COMPOSITE`]'s.
-pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostPipeline, triangle: bool) {
+/// `interface`, asked only for the composite while VR wants it, names the
+/// texture the composite reads: the interface alone, which is then copied
+/// too.
+pub(crate) fn before_target_draw(
+    list: &HostList,
+    target: This,
+    pipeline: &HostPipeline,
+    triangle: bool,
+    interface: impl FnOnce() -> Option<This>,
+) {
     let Some(texture) = crate::resource::host_resource(target) else { return };
     let shown = texture.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
@@ -168,7 +190,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         }
         return;
     };
-    let Some(copy) = hudless_texture(texture, id) else { return };
+    let Some(copy) = hudless_texture(texture, id, &HUD_TEXTURES) else { return };
     crate::cardzones::own(list, CARD_COPY);
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.
@@ -183,9 +205,14 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     // The host copy outlives the title's release of its resource until the
     // list has run.
     list.hold(Box::new(host_texture));
+    let interface = if crate::vr::interface_wanted() {
+        interface().and_then(|ui| copy_interface(list, ui, id))
+    } else {
+        None
+    };
     let mut pending = lock(&HUD_PENDING);
     pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy });
+    pending.push(Copied { id, target: shown, texture: copy, interface });
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -205,12 +232,46 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     }
 }
 
-/// One of the four textures the colour without the interface is copied to
-/// (the first of them, from `id` on, that no pending or submitted copy
-/// still names), made like `target` in the swap chain's format; `None` if
-/// `target` is no plain 2D texture of a format that is shown, or all four
-/// are in use.
-fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
+/// The interface alone, `ui` (the title's texture the composite reads),
+/// copied into a texture of ours in `list` in front of the composite, for
+/// copy `id`; `None` if it cannot be.
+fn copy_interface(list: &HostList, ui: This, id: u64) -> Option<ID3D12Resource> {
+    let texture = crate::resource::host_resource(ui)?;
+    let host_texture = crate::resource::host_copy(ui)?;
+    let layout = list.layout_now(&host_texture)?;
+    let copy = hudless_texture(texture, id, &HUD_INTERFACE_TEXTURES)?;
+    let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
+    crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
+    // SAFETY: an open list; the source is in a copy-source layout in it,
+    // ours is a copy's destination; same size, one level, formats of one
+    // family.
+    unsafe { list.list.CopyResource(&copy, texture) };
+    crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
+    list.keep(&copy);
+    list.hold(Box::new(host_texture));
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if !ONCE.swap(true, Ordering::Relaxed) {
+        // SAFETY: a live texture.
+        let desc = unsafe { texture.GetDesc() };
+        tracing::info!(
+            width = desc.Width,
+            height = desc.Height,
+            format = desc.Format.0,
+            "VR: the interface alone is copied in front of the title's interface composite (first time)"
+        );
+    }
+    Some(copy)
+}
+
+/// One of the four textures of `ring` a copy is made to (the first of
+/// them, from `id` on, that no pending or submitted copy still names),
+/// made like `target` in the swap chain's format; `None` if `target` is no
+/// plain 2D texture of a format that is shown, or all four are in use.
+fn hudless_texture(
+    target: &ID3D12Resource,
+    id: u64,
+    ring: &Mutex<Option<HudlessTextures>>,
+) -> Option<ID3D12Resource> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -232,7 +293,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
-    let mut slot = lock(&HUD_TEXTURES);
+    let mut slot = lock(ring);
     if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
         let mut ours = desc;
         ours.Format = format;
@@ -250,7 +311,9 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     let submitted = lock(&HUD_SUBMITTED);
     let busy = |t: &ID3D12Resource| {
         let at = t.as_raw() as usize;
-        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
+        pending.iter().chain(submitted.iter()).any(|c| {
+            c.texture.as_raw() as usize == at || c.interface.as_ref().is_some_and(|i| i.as_raw() as usize == at)
+        })
     };
     for i in 0..4 {
         let pick = (id as usize + i) % 4;
@@ -288,7 +351,7 @@ pub(crate) fn submitted(id: u64) {
 /// if any, is the frame's colour without the interface. Called for every
 /// present, frame generation or not: a copy is never left for a later
 /// frame's present to take.
-pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Hudless> {
     let shown_addr = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
@@ -320,5 +383,6 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
             "frame generation: hudless copies, last ten seconds"
         );
     }
-    first.map(|c| c.texture)
+    first.map(|c| Hudless { bare: c.texture, interface: c.interface })
 }
+

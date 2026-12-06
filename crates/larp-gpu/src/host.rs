@@ -14980,14 +14980,17 @@ impl Host {
                     None
                 };
                 let bare = match (&hudless, over.is_empty()) {
-                    (Some(copied), _) => crate::vr::Bare::Copied(copied),
+                    (Some(copied), _) => crate::vr::Bare::Copied(&copied.bare, copied.interface.as_ref()),
                     (None, false) => crate::vr::Bare::Plane(shown),
                     (None, true) => crate::vr::Bare::None,
                 };
                 crate::vr::record(&self.device, list, &back, [width, height], format, bare);
                 if let Some(copied) = hudless {
-                    // Until the list that copies from it has run.
-                    retire(copied);
+                    // Until the list that copies from them has run.
+                    retire(copied.bare);
+                    if let Some(interface) = copied.interface {
+                        retire(interface);
+                    }
                 }
             }
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
