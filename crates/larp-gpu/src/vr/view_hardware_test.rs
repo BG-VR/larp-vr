@@ -1,0 +1,959 @@
+//! The immersive drawing on the machine's own GPU: a picture whose left
+//! half is red and right half green, top quarter blue, all at one distance,
+//! drawn for eyes placed and turned in known ways, read back.
+
+use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+use super::super::{DepthView, Picture, transition};
+use super::*;
+
+const W: u32 = 64;
+const H: u32 = 32;
+
+struct Gpu {
+    device: ID3D12Device,
+    queue: ID3D12CommandQueue,
+}
+
+fn gpu() -> Option<Gpu> {
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: plain device creation on the default adapter.
+    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.ok()?;
+    let device = device?;
+    // SAFETY: a plain queue.
+    let queue = unsafe {
+        device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })
+    }
+    .ok()?;
+    Some(Gpu { device, queue })
+}
+
+/// Records `record` into a list of its own, runs it and waits.
+fn run(g: &Gpu, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+    // SAFETY: our own objects, waited for before they are dropped.
+    unsafe {
+        let allocator: ID3D12CommandAllocator = g
+            .device
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            .unwrap();
+        let list: ID3D12GraphicsCommandList = g
+            .device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+            .unwrap();
+        record(&list);
+        list.Close().unwrap();
+        g.queue
+            .ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+        let fence: ID3D12Fence = g.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        g.queue.Signal(&fence, 1).unwrap();
+        let event = CreateEventW(None, false, false, None).unwrap();
+        fence.SetEventOnCompletion(1, event).unwrap();
+        WaitForSingleObject(event, 5000);
+    }
+}
+
+fn target(g: &Gpu, format: DXGI_FORMAT) -> ID3D12Resource {
+    committed(&g.device, (W, H), format).unwrap()
+}
+
+/// Clears rectangles of `texture` (common state before and after).
+fn paint(g: &Gpu, texture: &ID3D12Resource, format: DXGI_FORMAT, rects: &[([f32; 4], RECT)]) {
+    // SAFETY: our heap and a live texture.
+    unsafe {
+        let heap: ID3D12DescriptorHeap = g
+            .device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        let rtv = heap.GetCPUDescriptorHandleForHeapStart();
+        let view = D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        g.device.CreateRenderTargetView(texture, Some(&view), rtv);
+        run(g, |list| {
+            list.ResourceBarrier(&[transition(
+                texture,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+            for (colour, rect) in rects {
+                list.ClearRenderTargetView(rtv, colour, Some(&[*rect]));
+            }
+            list.ResourceBarrier(&[transition(
+                texture,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        });
+    }
+}
+
+/// The RGBA8 pixels of `texture` (common state).
+fn read(g: &Gpu, texture: &ID3D12Resource) -> Vec<[u8; 4]> {
+    read_sized(g, texture, W, H, DXGI_FORMAT_R8G8B8A8_UNORM)
+}
+
+/// The RGBA8 pixels of `texture`, `w` (a multiple of 64) by `h`.
+fn read_sized(
+    g: &Gpu,
+    texture: &ID3D12Resource,
+    w: u32,
+    h: u32,
+    format: DXGI_FORMAT,
+) -> Vec<[u8; 4]> {
+    let pitch = w * 4;
+
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_READBACK,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: u64::from(pitch * h),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation, copy, map.
+    unsafe {
+        g.device
+            .CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut buffer,
+            )
+            .unwrap();
+        let buffer = buffer.unwrap();
+        run(g, |list| {
+            list.ResourceBarrier(&[transition(
+                texture,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&buffer),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: format,
+                            Width: w,
+                            Height: h,
+                            Depth: 1,
+                            RowPitch: pitch,
+                        },
+                    },
+                },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
+            };
+            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            list.ResourceBarrier(&[transition(
+                texture,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        });
+        let mut at = std::ptr::null_mut();
+        buffer.Map(0, None, Some(&mut at)).unwrap();
+        let pixels = std::slice::from_raw_parts(at.cast::<[u8; 4]>(), (w * h) as usize).to_vec();
+        buffer.Unmap(0, None);
+        pixels
+    }
+}
+
+fn rect(l: u32, t: u32, r: u32, b: u32) -> RECT {
+    RECT {
+        left: l as i32,
+        top: t as i32,
+        right: r as i32,
+        bottom: b as i32,
+    }
+}
+
+/// What a pixel is: r(ed), g(reen), b(lue), k (black), ? otherwise.
+fn what(p: [u8; 4]) -> char {
+    match (
+        p[0] > 200,
+        p[1] > 200,
+        p[2] > 200,
+        p[0] < 30 && p[1] < 30 && p[2] < 30,
+    ) {
+        (true, false, false, _) => 'r',
+        (false, true, false, _) => 'g',
+        (false, false, true, _) => 'b',
+        (_, _, _, true) => 'k',
+        _ => '?',
+    }
+}
+
+fn row(pixels: &[[u8; 4]], y: u32) -> String {
+    (0..W).map(|x| what(pixels[(y * W + x) as usize])).collect()
+}
+
+#[test]
+#[ignore = "requires a D3D12 GPU"]
+fn the_eyes_see_the_picture_from_where_they_are() {
+    let Some(g) = gpu() else { return };
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    // The picture: red | green, a blue band over the top quarter.
+    let picture_texture = target(&g, format);
+    paint(
+        &g,
+        &picture_texture,
+        format,
+        &[
+            ([1.0, 0.0, 0.0, 1.0], rect(0, 0, W / 2, H)),
+            ([0.0, 1.0, 0.0, 1.0], rect(W / 2, 0, W, H)),
+            ([0.0, 0.0, 1.0, 1.0], rect(0, 0, W, H / 4)),
+        ],
+    );
+    // Everything 10 m off: inverted depth with an endless far plane, near 0.1.
+    let depth_texture = target(&g, DXGI_FORMAT_R32_FLOAT);
+    paint(
+        &g,
+        &depth_texture,
+        DXGI_FORMAT_R32_FLOAT,
+        &[([0.01, 0.0, 0.0, 0.0], rect(0, 0, W, H))],
+    );
+    let picture = Picture {
+        texture: picture_texture,
+        width: W,
+        height: H,
+        format,
+        bare: None,
+        depth: Some(DepthView {
+            texture: depth_texture,
+            view_format: DXGI_FORMAT_R32_FLOAT,
+        }),
+        frame: None,
+        serial: 1,
+    };
+    let src_tan = [1.0, 0.5];
+    let common = Common {
+        mode: 0,
+        paper_white: 200.0,
+        use_bare: false,
+        hud_threshold: 0.03,
+        render: [W as f32, H as f32],
+        near: 0.1,
+        far: 1e9,
+        inverted: true,
+        hud_z: 2.5,
+        src_tan,
+        axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        fill: 0.0,
+        picture: [W as f32, H as f32],
+    };
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let eye = |rows, origin| Eye {
+        rect: [0, 0, W, H],
+        tan: [-src_tan[0], src_tan[0], src_tan[1], -src_tan[1]],
+        rows,
+        origin,
+        overlay: false,
+    };
+    let mut view = View::new(&g.device, &g.queue, format).unwrap();
+    let mut draw = |e: Eye| {
+        let out = target(&g, format);
+        view.draw(&picture, &common, &out, &[e], 0).unwrap();
+        view.idle();
+        read(&g, &out)
+    };
+
+    // Where the camera was, looking where it looked: the picture itself.
+    let same = draw(eye(identity, [0.0, 0.0, 0.0]));
+    let mid = row(&same, H / 2);
+    assert_eq!(&mid[..30], "r".repeat(30), "left half: {mid}");
+    assert_eq!(&mid[34..], "g".repeat(30), "right half: {mid}");
+    assert!(
+        row(&same, 2).chars().all(|c| c == 'b'),
+        "the top is blue: {}",
+        row(&same, 2)
+    );
+    assert_eq!(
+        &row(&same, H - 2)[..30],
+        "r".repeat(30),
+        "the bottom is not"
+    );
+
+    // An eye 2 m to the right of the camera: the 10 m points move left by
+    // 2/10 of a unit of tangent, a tenth of the width (6.4 px).
+    let right = draw(eye(identity, [2.0, 0.0, 0.0]));
+    let edge = row(&right, H / 2).find('g').unwrap();
+    assert!(
+        (24..=27).contains(&edge),
+        "the edge moved left: {}",
+        row(&right, H / 2)
+    );
+    // And 2 m up: the points move down by a fifth of the height (6.4 px):
+    // the blue band's lower edge from row 8 to about 14, black above it.
+    let up = draw(eye(identity, [0.0, 2.0, 0.0]));
+    let column: String = (0..H).map(|y| what(up[(y * W + 5) as usize])).collect();
+    let last_blue = column.rfind('b').unwrap();
+    assert!((13..=15).contains(&last_blue), "column {column}");
+    assert!(column.starts_with("kkkk"), "above the picture: {column}");
+
+    // Turned to look straight back: nothing of the picture.
+    let back = [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]];
+    let behind = draw(eye(back, [0.0, 0.0, 0.0]));
+    assert!(
+        row(&behind, H / 2).chars().all(|c| c == 'k'),
+        "{}",
+        row(&behind, H / 2)
+    );
+
+    // Turned a little left (about +Y): the picture moves right in the eye.
+    let a: f32 = 0.2;
+    let left_turn = [
+        [a.cos(), 0.0, a.sin()],
+        [0.0, 1.0, 0.0],
+        [-a.sin(), 0.0, a.cos()],
+    ];
+    let turned = draw(eye(left_turn, [0.0, 0.0, 0.0]));
+    let edge = row(&turned, H / 2).find('g').unwrap();
+    assert!(
+        edge > 34,
+        "turned left, the edge moves right: {}",
+        row(&turned, H / 2)
+    );
+}
+
+#[test]
+#[ignore = "requires a D3D12 GPU"]
+fn what_was_seen_fills_where_the_picture_does_not_reach() {
+    let Some(g) = gpu() else { return };
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let picture_texture = target(&g, format);
+    paint(
+        &g,
+        &picture_texture,
+        format,
+        &[
+            ([1.0, 0.0, 0.0, 1.0], rect(0, 0, W / 2, H)),
+            ([0.0, 1.0, 0.0, 1.0], rect(W / 2, 0, W, H)),
+        ],
+    );
+    let depth_texture = target(&g, DXGI_FORMAT_R32_FLOAT);
+    paint(
+        &g,
+        &depth_texture,
+        DXGI_FORMAT_R32_FLOAT,
+        &[([0.01, 0.0, 0.0, 0.0], rect(0, 0, W, H))],
+    );
+    let picture = |serial| Picture {
+        texture: picture_texture.clone(),
+        width: W,
+        height: H,
+        format,
+        bare: None,
+        depth: Some(DepthView {
+            texture: depth_texture.clone(),
+            view_format: DXGI_FORMAT_R32_FLOAT,
+        }),
+        frame: None,
+        serial,
+    };
+    let src_tan = [1.0, 0.5];
+    let common = |axes| Common {
+        mode: 0,
+        paper_white: 200.0,
+        use_bare: false,
+        hud_threshold: 0.03,
+        render: [W as f32, H as f32],
+        near: 0.1,
+        far: 1e9,
+        inverted: true,
+        hud_z: 2.5,
+        src_tan,
+        axes,
+        fill: 0.6,
+        picture: [W as f32, H as f32],
+    };
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let eye = |rows| Eye {
+        rect: [0, 0, W, H],
+        tan: [-src_tan[0], src_tan[0], src_tan[1], -src_tan[1]],
+        rows,
+        origin: [0.0; 3],
+        overlay: false,
+    };
+    let mut view = View::new(&g.device, &g.queue, format).unwrap();
+    let mut draw = |p: &Picture, c: &Common, e: Eye| {
+        let out = target(&g, format);
+        view.draw(p, c, &out, &[e], 0).unwrap();
+        view.idle();
+        read(&g, &out)
+    };
+    // The camera looks along the world's -Z: seen, and kept.
+    draw(&picture(10), &common(identity), eye(identity));
+    // Then turned 90 degrees left about the world's Y (its forward -X).
+    let turned = [[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]];
+    // The eye turned 90 degrees right of that camera: back along -Z, where
+    // nothing is drawn now, but the first picture was seen: dimmed.
+    let right_turn = [[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]];
+    let seen = draw(&picture(11), &common(turned), eye(right_turn));
+    let left = seen[(H / 2 * W + 16) as usize];
+    let right = seen[(H / 2 * W + 48) as usize];
+    // 0.6 of full red / green, linear in a UNORM target: about 153.
+    assert!(
+        (140..=165).contains(&left[0]) && left[1] < 20,
+        "left {left:?}"
+    );
+    assert!(
+        (140..=165).contains(&right[1]) && right[0] < 20,
+        "right {right:?}"
+    );
+    // Straight up was never seen: black.
+    let up = [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]];
+    let sky = draw(&picture(11), &common(turned), eye(up));
+    assert_eq!(what(sky[(H / 2 * W + W / 2) as usize]), 'k');
+}
+
+#[test]
+#[ignore = "requires a D3D12 GPU"]
+fn an_overlay_leaves_what_its_picture_does_not_truly_show() {
+    let Some(g) = gpu() else { return };
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    // Red 2 m off on the left, green 20 m off on the right.
+    let picture_texture = target(&g, format);
+    paint(
+        &g,
+        &picture_texture,
+        format,
+        &[
+            ([1.0, 0.0, 0.0, 1.0], rect(0, 0, W / 2, H)),
+            ([0.0, 1.0, 0.0, 1.0], rect(W / 2, 0, W, H)),
+        ],
+    );
+    let depth_texture = target(&g, DXGI_FORMAT_R32_FLOAT);
+    paint(
+        &g,
+        &depth_texture,
+        DXGI_FORMAT_R32_FLOAT,
+        &[
+            ([0.05, 0.0, 0.0, 0.0], rect(0, 0, W / 2, H)),
+            ([0.005, 0.0, 0.0, 0.0], rect(W / 2, 0, W, H)),
+        ],
+    );
+    let picture = Picture {
+        texture: picture_texture,
+        width: W,
+        height: H,
+        format,
+        bare: None,
+        depth: Some(DepthView {
+            texture: depth_texture,
+            view_format: DXGI_FORMAT_R32_FLOAT,
+        }),
+        frame: None,
+        serial: 1,
+    };
+    let src_tan = [1.0, 0.5];
+    let common = Common {
+        mode: 0,
+        paper_white: 200.0,
+        use_bare: false,
+        hud_threshold: 0.03,
+        render: [W as f32, H as f32],
+        near: 0.1,
+        far: 1e9,
+        inverted: true,
+        hud_z: 2.5,
+        src_tan,
+        axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        fill: 0.0,
+        picture: [W as f32, H as f32],
+    };
+    // An eye half a metre right of the camera: the near red moves left
+    // 8 px, the far green under 1, and between them is what the picture
+    // has behind the red.
+    let eye = |overlay| Eye {
+        rect: [0, 0, W, H],
+        tan: [-src_tan[0], src_tan[0], src_tan[1], -src_tan[1]],
+        rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        origin: [0.5, 0.0, 0.0],
+        overlay,
+    };
+    let mut view = View::new(&g.device, &g.queue, format).unwrap();
+    let mut draw = |overlay: bool| {
+        let out = target(&g, format);
+        // What the eye showed already: blue.
+        paint(
+            &g,
+            &out,
+            format,
+            &[([0.0, 0.0, 1.0, 1.0], rect(0, 0, W, H))],
+        );
+        view.draw(&picture, &common, &out, &[eye(overlay)], 0)
+            .unwrap();
+        view.idle();
+        read(&g, &out)
+    };
+    // On its own the gap is filled from the edge.
+    let alone = row(&draw(false), H / 2);
+    assert!(!alone.contains('b'), "{alone}");
+    // Over another picture the gap keeps what that one shows.
+    let over = row(&draw(true), H / 2);
+    let kept = over.chars().filter(|&c| c == 'b').count();
+    assert!((4..=10).contains(&kept), "{over}");
+    assert!(over.starts_with("rrrrrrrrrrrrrrrrrrrr"), "{over}");
+    // (The last column looks past the picture's edge: kept too.)
+    assert!(
+        over[..W as usize - 1].ends_with("gggggggggggggggggggggggggggg"),
+        "{over}"
+    );
+    let gap = over.find('b').unwrap();
+    assert!((20..=28).contains(&gap), "{over}");
+}
+
+/// A floor 1.5 m below the camera running off to a wall 20 m away, its
+/// depth at half the picture's size (as the title's upscaler has it), a
+/// fine checker on it; an eye a few centimetres from the camera sees each
+/// point where it truly is, with no seams where the march's steps land.
+#[test]
+#[ignore = "requires a D3D12 GPU"]
+fn a_floor_seen_from_beside_the_camera_has_no_seams() {
+    let Some(g) = gpu() else { return };
+    const PW: u32 = 960;
+    const PH: u32 = 544;
+    const RW: u32 = PW / 2;
+    const RH: u32 = PH / 2;
+    const CELL: u32 = 3;
+    let src_tan = [1.0264f32, 0.5774];
+    let (floor, wall, near) = (-1.5f32, 20.0f32, 0.1f32);
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let picture_texture = committed(&g.device, (PW, PH), format).unwrap();
+    let mut cells = vec![([1.0, 0.0, 0.0, 1.0], rect(0, 0, PW, PH))];
+    for cy in 0..PH.div_ceil(CELL) {
+        for cx in 0..PW / CELL {
+            if (cx + cy) % 2 == 1 {
+                let (x, y) = (cx * CELL, cy * CELL);
+                cells.push((
+                    [0.0, 1.0, 0.0, 1.0],
+                    rect(x, y, x + CELL, (y + CELL).min(PH)),
+                ));
+            }
+        }
+    }
+    paint(&g, &picture_texture, format, &cells);
+    // The view depth along a ray of the camera with tangents `ty` (up).
+    let depth_of = |ty: f32| {
+        if ty < 0.0 {
+            (floor / ty).min(wall)
+        } else {
+            wall
+        }
+    };
+    let depth_texture = committed(&g.device, (RW, RH), DXGI_FORMAT_R32_FLOAT).unwrap();
+    let rows: Vec<([f32; 4], RECT)> = (0..RH)
+        .map(|y| {
+            let ty = (1.0 - 2.0 * (y as f32 + 0.5) / RH as f32) * src_tan[1];
+            // Inverted, endless far plane: near / distance.
+            ([near / depth_of(ty), 0.0, 0.0, 0.0], rect(0, y, RW, y + 1))
+        })
+        .collect();
+    paint(&g, &depth_texture, DXGI_FORMAT_R32_FLOAT, &rows);
+    let picture = Picture {
+        texture: picture_texture,
+        width: PW,
+        height: PH,
+        format,
+        bare: None,
+        depth: Some(DepthView {
+            texture: depth_texture,
+            view_format: DXGI_FORMAT_R32_FLOAT,
+        }),
+        frame: None,
+        serial: 1,
+    };
+    let common = Common {
+        mode: 0,
+        paper_white: 200.0,
+        use_bare: false,
+        hud_threshold: 0.03,
+        render: [RW as f32, RH as f32],
+        near,
+        far: 1e9,
+        inverted: true,
+        hud_z: 2.5,
+        src_tan,
+        axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        fill: 0.0,
+        picture: [PW as f32, PH as f32],
+    };
+    let origin = [0.032f32, 0.01, 0.01];
+    let eye = Eye {
+        rect: [0, 0, PW, PH],
+        tan: [-src_tan[0], src_tan[0], src_tan[1], -src_tan[1]],
+        rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        origin,
+        overlay: false,
+    };
+    let mut view = View::new(&g.device, &g.queue, format).unwrap();
+    let out = committed(&g.device, (PW, PH), format).unwrap();
+    view.draw(&picture, &common, &out, &[eye], 0).unwrap();
+    view.idle();
+    let seen = read_sized(&g, &out, PW, PH, format);
+    // Each pixel against where its ray truly lands on the floor or wall.
+    let mut wrong = vec![0u32; PH as usize];
+    let mut checked = 0u32;
+    for y in 0..PH {
+        for x in 0..PW {
+            let d = [
+                (2.0 * (x as f32 + 0.5) / PW as f32 - 1.0) * src_tan[0],
+                (1.0 - 2.0 * (y as f32 + 0.5) / PH as f32) * src_tan[1],
+                -1.0,
+            ];
+            let mut t = (wall - (-origin[2])) / 1.0;
+            if d[1] < 0.0 {
+                t = t.min((floor - origin[1]) / d[1]);
+            }
+            let p = [origin[0] + d[0] * t, origin[1] + d[1] * t, origin[2] - t];
+            let u = (0.5 + p[0] / -p[2] / (2.0 * src_tan[0])) * PW as f32;
+            let v = (0.5 - p[1] / -p[2] / (2.0 * src_tan[1])) * PH as f32;
+            if !(2.0..PW as f32 - 2.0).contains(&u) || !(2.0..PH as f32 - 2.0).contains(&v) {
+                continue;
+            }
+            // Away from the cells' edges, where filtering blends them.
+            let near_edge = |c: f32| {
+                let f = c / CELL as f32;
+                (f - f.round()).abs() * CELL as f32 <= 0.75
+            };
+            if near_edge(u) || near_edge(v) {
+                continue;
+            }
+            let green = ((u / CELL as f32) as u32 + (v / CELL as f32) as u32) % 2 == 1;
+            let want = if green { 'g' } else { 'r' };
+            checked += 1;
+            if what(seen[(y * PW + x) as usize]) != want {
+                wrong[y as usize] += 1;
+            }
+        }
+    }
+    let total: u32 = wrong.iter().sum();
+    let worst: Vec<(usize, u32)> = {
+        let mut rows: Vec<(usize, u32)> = wrong
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|r| r.1 > 0)
+            .collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.1));
+        rows.truncate(12);
+        rows
+    };
+    println!("checked {checked}, wrong {total}; worst rows (row, count): {worst:?}");
+    assert!(
+        total * 1000 <= checked,
+        "{total} of {checked} pixels show the wrong point; worst rows {worst:?}"
+    );
+}
+
+/// A post half a metre away in front of a wall 10 m off (red to its left,
+/// green to its right): an eye 10 cm to the right sees past the post's
+/// right edge, where the picture has only the post. That gap is the wall
+/// beside it, not the post stretched over it.
+#[test]
+#[ignore = "requires a D3D12 GPU"]
+fn the_gap_beside_a_near_post_shows_what_is_behind_it() {
+    let Some(g) = gpu() else { return };
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let picture_texture = target(&g, format);
+    let post = (28, 36);
+    paint(
+        &g,
+        &picture_texture,
+        format,
+        &[
+            ([1.0, 0.0, 0.0, 1.0], rect(0, 0, W / 2, H)),
+            ([0.0, 1.0, 0.0, 1.0], rect(W / 2, 0, W, H)),
+            ([0.0, 0.0, 1.0, 1.0], rect(post.0, 0, post.1, H)),
+        ],
+    );
+    let near = 0.1f32;
+    let depth_texture = target(&g, DXGI_FORMAT_R32_FLOAT);
+    paint(
+        &g,
+        &depth_texture,
+        DXGI_FORMAT_R32_FLOAT,
+        &[
+            ([near / 10.0, 0.0, 0.0, 0.0], rect(0, 0, W, H)),
+            ([near / 0.5, 0.0, 0.0, 0.0], rect(post.0, 0, post.1, H)),
+        ],
+    );
+    let picture = Picture {
+        texture: picture_texture,
+        width: W,
+        height: H,
+        format,
+        bare: None,
+        depth: Some(DepthView {
+            texture: depth_texture,
+            view_format: DXGI_FORMAT_R32_FLOAT,
+        }),
+        frame: None,
+        serial: 1,
+    };
+    let src_tan = [1.0, 0.5];
+    let common = Common {
+        mode: 0,
+        paper_white: 200.0,
+        use_bare: false,
+        hud_threshold: 0.03,
+        render: [W as f32, H as f32],
+        near,
+        far: 1e9,
+        inverted: true,
+        hud_z: 2.5,
+        src_tan,
+        axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        fill: 0.0,
+        picture: [W as f32, H as f32],
+    };
+    let mut view = View::new(&g.device, &g.queue, format).unwrap();
+    let out = target(&g, format);
+    let eye = Eye {
+        rect: [0, 0, W, H],
+        tan: [-src_tan[0], src_tan[0], src_tan[1], -src_tan[1]],
+        rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        origin: [0.1, 0.0, 0.0],
+        overlay: false,
+    };
+    view.draw(&picture, &common, &out, &[eye], 0).unwrap();
+    view.idle();
+    let seen = row(&read(&g, &out), H / 2);
+    // The post moves left by 0.1 / 0.5 of a unit of tangent (6.4 px), the
+    // wall by a fiftieth of that: about 22..30 is the post, and right of
+    // it the gap, green.
+    let blue = seen.chars().filter(|&c| c == 'b').count();
+    assert!(blue <= 9, "the post is no wider than it is: {seen}");
+    // Past the post's edge (a pixel of it blended with the wall).
+    let after = seen.rfind('b').unwrap() + 1;
+    assert!(
+        seen[after + 1..].chars().all(|c| c == 'g'),
+        "right of the post, the wall: {seen}"
+    );
+
+    assert!(
+        seen[..20].chars().all(|c| c == 'r'),
+        "left of it too: {seen}"
+    );
+}
+
+/// Things far off against the sky (red 300 m away left, the sky right,
+/// with a thin green wire 60 m off across it): an eye a few centimetres
+/// from the camera sees them where they are, no copy of an edge beside it.
+#[test]
+#[ignore = "requires a D3D12 GPU"]
+fn far_edges_against_the_sky_stay_where_they_are() {
+    let Some(g) = gpu() else { return };
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let picture_texture = target(&g, format);
+    let wire = (W / 2 + 8, W / 2 + 10);
+    paint(
+        &g,
+        &picture_texture,
+        format,
+        &[
+            ([1.0, 0.0, 0.0, 1.0], rect(0, 0, W / 2, H)),
+            ([0.0, 0.0, 1.0, 1.0], rect(W / 2, 0, W, H)),
+            ([0.0, 1.0, 0.0, 1.0], rect(wire.0, 0, wire.1, H)),
+        ],
+    );
+    let near = 0.1f32;
+    let depth_texture = target(&g, DXGI_FORMAT_R32_FLOAT);
+    paint(
+        &g,
+        &depth_texture,
+        DXGI_FORMAT_R32_FLOAT,
+        &[
+            ([near / 300.0, 0.0, 0.0, 0.0], rect(0, 0, W / 2, H)),
+            // The sky: the far plane, endlessly far.
+            ([0.0, 0.0, 0.0, 0.0], rect(W / 2, 0, W, H)),
+            ([near / 60.0, 0.0, 0.0, 0.0], rect(wire.0, 0, wire.1, H)),
+        ],
+    );
+    let picture = Picture {
+        texture: picture_texture,
+        width: W,
+        height: H,
+        format,
+        bare: None,
+        depth: Some(DepthView {
+            texture: depth_texture,
+            view_format: DXGI_FORMAT_R32_FLOAT,
+        }),
+        frame: None,
+        serial: 1,
+    };
+    let src_tan = [1.0, 0.5];
+    let common = Common {
+        mode: 0,
+        paper_white: 200.0,
+        use_bare: false,
+        hud_threshold: 0.03,
+        render: [W as f32, H as f32],
+        near,
+        far: 1e9,
+        inverted: true,
+        hud_z: 2.5,
+        src_tan,
+        axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        fill: 0.0,
+        picture: [W as f32, H as f32],
+    };
+    let mut view = View::new(&g.device, &g.queue, format).unwrap();
+    for origin in [[0.032, 0.0, 0.0], [-0.032, 0.01, 0.0], [0.05, 0.02, 0.03]] {
+        let out = target(&g, format);
+        let eye = Eye {
+            rect: [0, 0, W, H],
+            tan: [-src_tan[0], src_tan[0], src_tan[1], -src_tan[1]],
+            rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            origin,
+            overlay: false,
+        };
+        view.draw(&picture, &common, &out, &[eye], 0).unwrap();
+        view.idle();
+        let pixels = read(&g, &out);
+        let want = format!(
+            "{}{}{}{}",
+            "r".repeat(32),
+            "b".repeat(8),
+            "g".repeat(2),
+            "b".repeat(22)
+        );
+        for y in [4, H / 2, H - 4] {
+            let seen = row(&pixels, y);
+            let off = seen
+                .chars()
+                .zip(want.chars())
+                .filter(|(a, b)| a != b)
+                .count();
+            assert!(off <= 1, "eye at {origin:?}, row {y}:\n{seen}\n{want}");
+        }
+    }
+}
+
+/// The title's depth at half the picture's size, its edges off the
+/// picture's by a pixel: the picture's distances follow the colour's edges
+/// (a pixel of the wall beside a post is the wall's distance, a pixel of
+/// the post the post's), and a surface's distance runs smoothly between
+/// the depth's pixels.
+#[test]
+#[ignore = "requires a D3D12 GPU"]
+fn the_distances_follow_the_pictures_edges() {
+    let Some(g) = gpu() else { return };
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let (rw, rh) = (W / 2, H / 2);
+    let picture_texture = target(&g, format);
+    // Wall: red left, green right; post, blue, over 29..=36.
+    paint(
+        &g,
+        &picture_texture,
+        format,
+        &[
+            ([1.0, 0.0, 0.0, 1.0], rect(0, 0, W / 2, H)),
+            ([0.0, 1.0, 0.0, 1.0], rect(W / 2, 0, W, H)),
+            ([0.0, 0.0, 1.0, 1.0], rect(29, 0, 37, H)),
+        ],
+    );
+    let near = 0.1f32;
+    let depth_texture = committed(&g.device, (rw, rh), DXGI_FORMAT_R32_FLOAT).unwrap();
+    // The post's depth over the depth's pixels 14..=17: the picture's
+    // 28..=35, a pixel left of the colour's.
+    paint(
+        &g,
+        &depth_texture,
+        DXGI_FORMAT_R32_FLOAT,
+        &[
+            ([near / 10.0, 0.0, 0.0, 0.0], rect(0, 0, rw, rh)),
+            ([near / 0.5, 0.0, 0.0, 0.0], rect(14, 0, 18, rh)),
+        ],
+    );
+    let picture = Picture {
+        texture: picture_texture,
+        width: W,
+        height: H,
+        format,
+        bare: None,
+        depth: Some(DepthView {
+            texture: depth_texture,
+            view_format: DXGI_FORMAT_R32_FLOAT,
+        }),
+        frame: None,
+        serial: 1,
+    };
+    let src_tan = [1.0, 0.5];
+    let common = Common {
+        mode: 0,
+        paper_white: 200.0,
+        use_bare: false,
+        hud_threshold: 0.03,
+        render: [rw as f32, rh as f32],
+        near,
+        far: 1e9,
+        inverted: true,
+        hud_z: 2.5,
+        src_tan,
+        axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        fill: 0.0,
+        picture: [W as f32, H as f32],
+    };
+    let mut view = View::new(&g.device, &g.queue, format).unwrap();
+    let out = target(&g, format);
+    let eye = Eye {
+        rect: [0, 0, W, H],
+        tan: [-src_tan[0], src_tan[0], src_tan[1], -src_tan[1]],
+        rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        origin: [0.0; 3],
+        overlay: false,
+    };
+    view.draw(&picture, &common, &out, &[eye], 0).unwrap();
+    view.idle();
+    let zmap = view.zmap[0].clone().unwrap().0;
+    let distances: Vec<f32> = read_sized(&g, &zmap, W, H, DXGI_FORMAT_R32_FLOAT)
+        .into_iter()
+        .map(f32::from_le_bytes)
+        .collect();
+    let at = |x: u32| distances[((H / 2) * W + x) as usize];
+    let shown: Vec<String> = (24..42).map(|x| format!("{x}:{:.2}", at(x))).collect();
+    let shown = shown.join(" ");
+    assert!(
+        (at(28) - 10.0).abs() < 0.5,
+        "the wall beside the post: {shown}"
+    );
+    for x in 29..=36 {
+        assert!((at(x) - 0.5).abs() < 0.05, "the post at {x}: {shown}");
+    }
+    assert!((at(37) - 10.0).abs() < 0.5, "the wall right of it: {shown}");
+    assert!(
+        (at(20) - 10.0).abs() < 0.5 && (at(45) - 10.0).abs() < 0.5,
+        "{shown}"
+    );
+}
