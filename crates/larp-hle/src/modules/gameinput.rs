@@ -30,6 +30,7 @@ mod playstation;
 mod script;
 mod sdl;
 mod stats;
+mod vrpad;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
@@ -906,7 +907,7 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(vrpad::wrap(host()))));
 
 type This = *const Object;
 type Out = *mut *const c_void;
