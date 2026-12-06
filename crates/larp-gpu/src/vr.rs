@@ -28,10 +28,13 @@
 //! buffer is copied there ([`dispatched`]) and paired with the frame's
 //! present as frame generation pairs it (by title list, at submission:
 //! [`submitted`]). Without depth both modes show the flat screen. The
-//! title's interface is kept at one distance (the screen's plane, or
-//! `LARP_VR_HUD_DISTANCE`), told apart from the scene by comparing the
-//! picture with the colour without the interface (`crate::hudless`, or the
-//! title's first plane where it presents its interface as a second).
+//! title's interface is told apart from the scene by comparing the picture
+//! with the colour without the interface (`crate::hudless`, or the title's
+//! first plane where it presents its interface as a second): in `screen`
+//! it stays in the screen's plane; in `immersive` it is cut out onto a
+//! panel of its own floating in front of the eyes ([`hud`], `LARP_VR_HUD`),
+//! the scene drawn without it, or (`LARP_VR_HUD=world`) kept in the scene
+//! at `LARP_VR_HUD_DISTANCE`.
 //!
 //! The order of things:
 //! - before the host device is made ([`adapter`]), the OpenXR loader
@@ -57,6 +60,7 @@
 pub mod fov;
 mod gpu;
 mod head;
+mod hud;
 pub mod pad;
 pub mod sixdof;
 mod view;
@@ -93,6 +97,12 @@ pub fn active() -> bool {
 /// Whether the two eyes are made from depth: VR on and `LARP_VR_3D` not off.
 pub fn stereo() -> bool {
     active() && settings().three_d
+}
+
+/// Whether the title's interface alone is wanted, copied at its composite
+/// (`crate::hudless`): `immersive`, with the interface on its panel.
+pub(crate) fn interface_wanted() -> bool {
+    stereo() && IMMERSIVE.load(Ordering::Acquire) && settings().hud == hud::Shown::Panel
 }
 
 /// Whether the head may turn the title's camera: asked for (`LARP_VR=1`,
@@ -221,8 +231,18 @@ struct Settings {
     /// default 1); more makes the world look smaller and nearer.
     depth: f32,
     /// `immersive`: where the interface stands, in metres
-    /// (`LARP_VR_HUD_DISTANCE`, 0.5 to 50, default 2.5).
+    /// (`LARP_VR_HUD_DISTANCE`, 0.5 to 50, default 1.5).
     hud_distance: f32,
+    /// `immersive`: the interface on a panel of its own (`LARP_VR_HUD`:
+    /// `panel`, the default) or in the scene (`world`).
+    hud: hud::Shown,
+    /// The panel's width, in metres (`LARP_VR_HUD_WIDTH`, 0.2 to 20,
+    /// default 1.3: about 47 degrees across at 1.5 m), up (+) or down (-)
+    /// from eye level (`LARP_VR_HUD_HEIGHT`, -2 to 2, default -0.1), and how
+    /// it follows the head (`LARP_VR_HUD_FOLLOW`).
+    hud_width: f32,
+    hud_height: f32,
+    hud_follow: hud::Follow,
     /// `immersive`: the head turns the title's camera (`LARP_VR_HEAD_LOOK`,
     /// default on).
     head_look: bool,
@@ -289,7 +309,11 @@ fn settings() -> &'static Settings {
             strength: number("LARP_VR_3D_STRENGTH", 1.0, 0.0, 3.0),
             convergence: number("LARP_VR_CONVERGENCE", 5.0, 0.5, 100.0),
             depth: number("LARP_VR_DEPTH", 1.0, 0.1, 4.0),
-            hud_distance: number("LARP_VR_HUD_DISTANCE", 2.5, 0.5, 50.0),
+            hud_distance: number("LARP_VR_HUD_DISTANCE", 1.5, 0.5, 50.0),
+            hud: hud::parse_shown(std::env::var("LARP_VR_HUD").ok().as_deref()),
+            hud_width: number("LARP_VR_HUD_WIDTH", 1.3, 0.2, 20.0),
+            hud_height: number("LARP_VR_HUD_HEIGHT", -0.1, -2.0, 2.0),
+            hud_follow: hud::parse_follow(std::env::var("LARP_VR_HUD_FOLLOW").ok().as_deref()),
             head_look: switch("LARP_VR_HEAD_LOOK", true),
             six_dof,
             six_dof_limit: number(
@@ -329,6 +353,11 @@ fn settings() -> &'static Settings {
                 convergence = settings.convergence,
                 depth = settings.depth,
                 hud_distance = settings.hud_distance,
+                hud = ?settings.hud,
+                hud_width = settings.hud_width,
+                hud_height = settings.hud_height,
+                hud_follow = ?settings.hud_follow,
+
                 head_look = settings.head_look,
                 six_dof = ?settings.six_dof,
                 six_dof_limit = settings.six_dof_limit,
@@ -774,6 +803,9 @@ pub(crate) struct Picture {
     format: DXGI_FORMAT,
     /// The colour without the interface, read as `format`, if known.
     bare: Option<ID3D12Resource>,
+    /// The interface alone, as the title blends it over the colour without
+    /// it (premultiplied), and what it is read as, if known.
+    interface: Option<(ID3D12Resource, DXGI_FORMAT)>,
     depth: Option<DepthView>,
     frame: Option<Frame>,
     serial: u64,
@@ -806,6 +838,7 @@ struct Copies {
 struct Slot {
     picture: Option<(ID3D12Resource, [u32; 2], DXGI_FORMAT)>,
     bare: Option<(ID3D12Resource, (u64, u32, i32))>,
+    interface: Option<(ID3D12Resource, (u64, u32, i32))>,
     depth: Option<(ID3D12Resource, (u64, u32, i32), DXGI_FORMAT)>,
     /// The last frame's depth: what it was.
     frame: Option<Frame>,
@@ -822,8 +855,9 @@ static SERIAL: AtomicU64 = AtomicU64::new(0);
 /// Where the colour without the interface comes from at a present.
 pub(crate) enum Bare<'a> {
     /// A copy taken in front of the interface's composite
-    /// (`crate::hudless`), in the copy destination state.
-    Copied(&'a ID3D12Resource),
+    /// (`crate::hudless`), in the copy destination state, and of the
+    /// interface alone there, if it was copied (the same state).
+    Copied(&'a ID3D12Resource, Option<&'a ID3D12Resource>),
     /// The title's first plane, its interface being a later one.
     Plane(&'a crate::resource::HostTexture),
     None,
@@ -960,6 +994,7 @@ pub(crate) fn record(
         height: size[1],
         format,
         bare: None,
+        interface: None,
         depth: None,
         frame: None,
         serial: 0,
@@ -970,7 +1005,7 @@ pub(crate) fn record(
     }
     // The colour without the interface, read as the picture is.
     let from = match &bare {
-        Bare::Copied(texture) => Some((*texture, None)),
+        Bare::Copied(texture, _) => Some((*texture, None)),
         Bare::Plane(plane) => Some((&plane.texture, Some(*plane))),
         Bare::None => None,
     };
@@ -1026,6 +1061,51 @@ pub(crate) fn record(
             staged.bare = Some(ours);
         }
     }
+    // The interface alone, read as what its family shows.
+    if let Bare::Copied(_, Some(source)) = &bare {
+        // SAFETY: a live texture.
+        let desc = unsafe { source.GetDesc() };
+        if let Some((typeless, read)) = colour_formats(desc.Format)
+            && let Some(ours) = ours_like(
+                &mut copies.slots[at].interface,
+                &desc,
+                typeless,
+                D3D12_RESOURCE_FLAG_NONE,
+            )
+        {
+            // SAFETY: an open list; our texture in the common state, the
+            // copy in the copy destination state.
+            unsafe {
+                list.ResourceBarrier(&[
+                    transition(
+                        &ours,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    ),
+                    transition(
+                        *source,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    ),
+                ]);
+                list.CopyResource(&ours, *source);
+                list.ResourceBarrier(&[
+                    transition(
+                        &ours,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    ),
+                    transition(
+                        *source,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    ),
+                ]);
+            }
+            staged.interface = Some((ours, read));
+        }
+    }
+
     match dispatch {
         Some(dispatch) => {
             // SAFETY: a live texture.
@@ -1283,6 +1363,14 @@ fn run(
     // could not be), its swapchain, and each eye's size: the runtime's own.
     let mut immersive_view: Option<Option<view::View>> = None;
     let mut view_chain: Option<Chain> = None;
+    // `immersive`'s interface panel (`hud`): its swapchain, the picture
+    // last drawn into it, whether it holds an interface to show, where it
+    // stands, and the last frame's display time (for its following).
+    let mut hud_chain: Option<Chain> = None;
+    let mut hud_drawn = 0u64;
+    let mut hud_ready = false;
+    let mut panel = hud::Panel::default();
+    let mut last_time: Option<xr::Time> = None;
     let eye_size = instance
         .enumerate_view_configuration_views(system, xr::ViewConfigurationType::PRIMARY_STEREO)
         .ok()
@@ -1352,6 +1440,8 @@ fn run(
 
         SHOWING.store(state.should_render, Ordering::Release);
         let time = state.predicted_display_time;
+        let dt = last_time.map_or(0.0, |t| (time.as_nanos() - t.as_nanos()) as f32 * 1e-9);
+        last_time = Some(time);
         if !state.should_render {
             stream
                 .end(time, xr::EnvironmentBlendMode::OPAQUE, &[])
@@ -1390,6 +1480,7 @@ fn run(
             anchor = None;
         }
         if anchor.is_none() {
+            panel.recenter();
             anchor = head_now.map(|at| {
                 head::level(
                     at.pose,
@@ -1491,6 +1582,56 @@ fn run(
                         Some([l, r]) => vec![(l, vec![(0, false)], 0), (r, vec![(1, false)], 1)],
                         None => vec![(picture.clone(), vec![(0, false), (1, false)], 0)],
                     };
+                    // The interface panel is drawn from the newest picture
+                    // drawn here that has the colour without the interface,
+                    // once a picture.
+                    let panel_on = settings.hud == hud::Shown::Panel;
+                    let hud_from = if panel_on {
+                        draws
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (p, which, _))| {
+                                !which.is_empty() && p.frame.is_some() && p.bare.is_some()
+                            })
+                            .max_by_key(|(_, (p, _, _))| p.serial)
+                            .map(|(i, (p, _, _))| (i, p.serial))
+                    } else {
+                        None
+                    };
+                    if panel_on && picture.bare.is_none() {
+                        // No colour without the interface: it stays in the scene.
+                        hud_ready = false;
+                    }
+                    let hud_from = hud_from.filter(|&(_, serial)| serial != hud_drawn);
+                    let mut hud_image = None;
+                    if let Some((at, _)) = hud_from {
+                        let p = &draws[at].0;
+                        let size = fit((p.width, p.height), max_size);
+                        if hud_chain.as_ref().is_none_or(|c| c.size != size) {
+                            drawing.idle();
+                            hud_ready = false;
+                            let _ = hud_chain.take();
+                            hud_chain = Some(
+                                Chain::new(&session, format, size)
+                                    .map_err(xr_error("no interface swapchain"))?,
+                            );
+                            tracing::info!(
+                                width = size.0,
+                                height = size.1,
+                                "VR: interface panel swapchain made"
+                            );
+                        }
+                        if let Some(c) = hud_chain.as_mut() {
+                            let i = c
+                                .swapchain
+                                .acquire_image()
+                                .map_err(xr_error("interface image not acquired"))?;
+                            c.swapchain
+                                .wait_image(xr::Duration::INFINITE)
+                                .map_err(xr_error("interface image wait"))?;
+                            hud_image = Some((at, i as usize));
+                        }
+                    }
                     let index = chain
                         .swapchain
                         .acquire_image()
@@ -1500,7 +1641,7 @@ fn run(
                         .wait_image(xr::Duration::INFINITE)
                         .map_err(xr_error("image wait"))?;
                     let mut result = Ok(());
-                    for (shown, which, slot) in &draws {
+                    for (n, (shown, which, slot)) in draws.iter().enumerate() {
                         if which.is_empty() {
                             continue;
                         }
@@ -1565,6 +1706,12 @@ fn run(
                                 0.0
                             },
                             picture: [shown.width as f32, shown.height as f32],
+                            hud_apart: panel_on && shown.bare.is_some(),
+                            has_ui: false,
+                        };
+                        let hud_target = match (hud_image, hud_chain.as_ref()) {
+                            (Some((at, i)), Some(c)) if at == n => Some((&c.images[i], c.size)),
+                            _ => None,
                         };
                         result = drawing.draw(
                             shown,
@@ -1572,6 +1719,7 @@ fn run(
                             &chain.images[index as usize],
                             &eyes,
                             *slot,
+                            hud_target,
                         );
                         if result.is_err() {
                             break;
@@ -1581,7 +1729,16 @@ fn run(
                         .swapchain
                         .release_image()
                         .map_err(xr_error("image not released"))?;
+                    if let (Some(_), Some(c)) = (hud_image, hud_chain.as_mut()) {
+                        c.swapchain
+                            .release_image()
+                            .map_err(xr_error("interface image not released"))?;
+                    }
                     result.map_err(|e| format!("the eyes were not drawn: {e}"))?;
+                    if let Some((_, serial)) = hud_from.filter(|_| hud_image.is_some()) {
+                        hud_drawn = serial;
+                        hud_ready = true;
+                    }
                     let sub = |x: u32| {
                         xr::SwapchainSubImage::new()
                             .swapchain(&chain.swapchain)
@@ -1607,9 +1764,64 @@ fn run(
                     let layer = xr::CompositionLayerProjection::new()
                         .space(&local)
                         .views(&layer_views);
+                    // The interface panel over the scene, see-through where
+                    // the interface is not (premultiplied).
+                    let panel_layer = match hud_chain.as_ref().filter(|_| hud_ready && panel_on) {
+                        Some(c) => {
+                            let (space, pose) = match settings.hud_follow {
+                                hud::Follow::Head => (
+                                    &view,
+                                    head::moved(
+                                        xr::Posef::IDENTITY,
+                                        [0.0, settings.hud_height, -settings.hud_distance],
+                                    ),
+                                ),
+                                hud::Follow::Room => (
+                                    &local,
+                                    head::moved(
+                                        anchor.unwrap_or_else(|| head::level(at.pose, true)),
+                                        [0.0, settings.hud_height, -settings.hud_distance],
+                                    ),
+                                ),
+                                hud::Follow::Lazy => (
+                                    &local,
+                                    panel.place(at.pose, dt, settings.hud_distance, settings.hud_height),
+                                ),
+                            };
+                            Some(
+                                xr::CompositionLayerQuad::new()
+                                    .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+                                    .space(space)
+                                    .eye_visibility(xr::EyeVisibility::BOTH)
+                                    .sub_image(
+                                        xr::SwapchainSubImage::new()
+                                            .swapchain(&c.swapchain)
+                                            .image_array_index(0)
+                                            .image_rect(xr::Rect2Di {
+                                                offset: xr::Offset2Di { x: 0, y: 0 },
+                                                extent: xr::Extent2Di {
+                                                    width: c.size.0 as i32,
+                                                    height: c.size.1 as i32,
+                                                },
+                                            }),
+                                    )
+                                    .pose(pose)
+                                    .size(xr::Extent2Df {
+                                        width: settings.hud_width,
+                                        height: settings.hud_width * c.size.1 as f32 / c.size.0.max(1) as f32,
+                                    }),
+                            )
+                        }
+                        None => None,
+                    };
+                    let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::D3D12>> = vec![&*layer];
+                    if let Some(p) = panel_layer.as_ref() {
+                        layers.push(&**p);
+                    }
                     stream
-                        .end(time, xr::EnvironmentBlendMode::OPAQUE, &[&layer])
+                        .end(time, xr::EnvironmentBlendMode::OPAQUE, &layers)
                         .map_err(xr_error("frame end"))?;
+
                     // The screen is drawn again if it comes back.
                     drawn = 0;
                     continue;
