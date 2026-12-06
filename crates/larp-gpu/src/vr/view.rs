@@ -36,10 +36,16 @@ Texture2D<float4> bare : register(t1);
 Texture2D<float> depth : register(t2);
 Texture2D<float> zmap : register(t3);
 Texture2D<float4> pano : register(t4);
+// The picture as shown, interface and all, for the panel.
+Texture2D<float4> shown : register(t5);
+// The interface alone, as the title blends it (premultiplied; `HAS_UI`).
+Texture2D<float4> ui : register(t6);
+// How much of the picture's middle the interface covers (one value).
+Texture2D<float> cover : register(t7);
 SamplerState smooth : register(s0);
 SamplerState around : register(s1);
 cbuffer Params : register(b0) {
-    float4 g[12];
+    float4 g[13];
 };
 #define MODE asuint(g[0].x)
 #define PAPER_WHITE g[0].y
@@ -66,6 +72,13 @@ cbuffer Params : register(b0) {
 #define OVERLAY (FILL < 0.0)
 #define MARCH_STEPS asuint(g[11].y)
 #define PIC g[11].zw
+#define FLAGS asuint(g[12].x)
+// The interface is drawn apart, on its panel: where the panel shows it
+// (`on_panel`) the scene is the colour without it, and elsewhere (marks
+// on the world, in the picture's middle) it stays on the scene, on the
+// surface it marks.
+#define HUD_APART ((FLAGS & 1u) != 0u)
+#define HAS_UI ((FLAGS & 2u) != 0u)
 static const float PI = 3.14159265;
 
 struct Corner {
@@ -110,9 +123,76 @@ float distance_at(float d) {
                        : NEAR_Z * FAR_Z / max(FAR_Z - d * (FAR_Z - NEAR_Z), 1e-7);
 }
 
+// The interface at `uv`, linear and premultiplied: the title's own
+// interface texture where blending it over the colour without the
+// interface makes the picture (so it is the interface there); else what
+// the picture has over that colour, as the least cover that explains the
+// difference (the interface taken as white where it brightens the scene,
+// black where it darkens it), in the picture's own values (where the
+// title blended it). Differences too small to be an interface are none.
+float4 hud_at(float2 uv) {
+    float3 f = shown.SampleLevel(smooth, uv, 0).rgb;
+    float3 b = bare.SampleLevel(smooth, uv, 0).rgb;
+    if (HAS_UI) {
+        float4 u = ui.SampleLevel(smooth, uv, 0);
+        float3 off = abs(u.rgb + b * (1.0 - u.a) - f);
+        if (max(off.r, max(off.g, off.b)) < 4.0 / 255.0) {
+            if (u.a < 1.0 / 255.0) {
+                return float4(0.0, 0.0, 0.0, 0.0);
+            }
+            return float4(decode(u.rgb / u.a) * u.a, u.a);
+        }
+    }
+    float3 apart = abs(f - b);
+    if (max(apart.r, max(apart.g, apart.b)) < 4.0 / 255.0) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    float3 top = max(1.0, max(f, b));
+    float3 up = (f - b) / max(top - b, 0.1);
+    float3 down = (b - f) / max(b, 0.1);
+    float3 each = max(up, down);
+    float a = saturate(max(each.r, max(each.g, each.b)));
+    float3 h = b + (f - b) / max(a, 1e-3);
+    return float4(decode(h) * a, a);
+}
+
+// The picture's edges and corners, where the title keeps its interface
+// proper (map, health, money, weapon, messages, subtitles).
+bool panel_region(float2 uv) {
+    return uv.x < 0.2 || uv.x > 0.8 || uv.y < 0.15 || uv.y > 0.85;
+}
+// A menu (pause menu, map, weapon wheel): the interface covers much of the
+// picture's middle; all of it goes to the panel then.
+bool menu() {
+    return cover.Load(int3(0, 0, 0)) > 0.3;
+}
+bool on_panel(float2 uv) {
+    return HUD_APART && (panel_region(uv) || menu());
+}
+// The scene's colour at `uv`.
+float3 scene_at(float2 uv) {
+    float3 f = full.SampleLevel(smooth, uv, 0).rgb;
+    float3 b = bare.SampleLevel(smooth, uv, 0).rgb;
+    return on_panel(uv) ? b : f;
+}
+
+// Cover: how much of the picture's middle the interface covers.
+float coverage(Corner c) : SV_Target {
+    uint n = 0u;
+    [loop] for (uint j = 0u; j < 12u; j++) {
+        [loop] for (uint i = 0u; i < 20u; i++) {
+            float2 uv = float2(0.2 + 0.6 * (float(i) + 0.5) / 20.0, 0.15 + 0.7 * (float(j) + 0.5) / 12.0);
+            if (hud_at(uv).a > 0.3) {
+                n++;
+            }
+        }
+    }
+    return float(n) / 240.0;
+}
+
 // Prep: the picture's distance at each of its pixels.
 float prep(Corner c) : SV_Target {
-    if (USE_BARE != 0u) {
+    if (USE_BARE != 0u && !HUD_APART) {
         float3 apart = abs(full.SampleLevel(smooth, c.uv, 0).rgb - bare.SampleLevel(smooth, c.uv, 0).rgb);
         if (max(apart.r, max(apart.g, apart.b)) > HUD_THRESHOLD) {
             return HUD_Z;
@@ -260,6 +340,14 @@ float4 panorama(Corner c) : SV_Target {
     return float4(decode(rgb), 1.0);
 }
 
+// The interface's panel: the interface where the panel shows it.
+float4 hud(Corner c) : SV_Target {
+    if (!(panel_region(c.uv) || menu())) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    return hud_at(c.uv);
+}
+
 // Whether the ray's point at inverse distance `w` is at or behind the
 // picture's surface there.
 bool behind(float3 o, float3 d, float w, out float2 uv) {
@@ -315,7 +403,7 @@ float4 view(Corner c) : SV_Target {
         // the same from wherever along the ray's direction it is seen.
         float2 sky;
         if (projected(d, sky) && zmap.Load(int3(int2(min(sky * PIC, PIC - 1.0)), 0)) >= 1e4) {
-            return float4(decode(full.SampleLevel(smooth, sky, 0).rgb), 1.0);
+            return float4(decode(scene_at(sky)), 1.0);
         }
     }
 
@@ -353,7 +441,7 @@ float4 view(Corner c) : SV_Target {
                 seen = true;
             }
             if (seen) {
-                return float4(decode(full.SampleLevel(smooth, uv, 0).rgb), 1.0);
+                return float4(decode(scene_at(uv)), 1.0);
             }
 
         }
@@ -373,14 +461,14 @@ float4 view(Corner c) : SV_Target {
 }
 "#;
 
-/// The draws' constants, as the shader's twelve `float4`s.
+/// The draws' constants, as the shader's thirteen `float4`s.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct Params(
     // Read by the GPU, through a pointer to the whole.
-    #[allow(dead_code)] pub [[f32; 4]; 12],
+    #[allow(dead_code)] pub [[f32; 4]; 13],
 );
-const PARAMS: u32 = 48;
+const PARAMS: u32 = 52;
 const _: () = assert!(size_of::<Params>() == PARAMS as usize * 4);
 
 /// What the drawing of a picture takes, the same for both eyes.
@@ -404,6 +492,12 @@ pub(crate) struct Common {
     pub fill: f32,
     /// The picture's size.
     pub picture: [f32; 2],
+    /// The interface is drawn apart, on its panel: the scene is made from
+    /// the colour without it where the panel shows it (the picture must
+    /// have that colour).
+    pub hud_apart: bool,
+    /// The picture has the interface alone (set by [`View::draw`]).
+    pub has_ui: bool,
 }
 
 /// One eye: its rectangle in the swapchain image, the tangents of its
@@ -425,7 +519,7 @@ pub(crate) struct Eye {
 const W_MAX: f32 = 10.0;
 
 fn params(c: &Common, eye: Option<&Eye>) -> Params {
-    let mut g = [[0f32; 4]; 12];
+    let mut g = [[0f32; 4]; 13];
     let bits = |v: u32| f32::from_bits(v);
     g[0] = [
         bits(c.mode),
@@ -464,6 +558,12 @@ fn params(c: &Common, eye: Option<&Eye>) -> Params {
         c.fill
     };
     g[11] = [fill, bits(steps), c.picture[0], c.picture[1]];
+    g[12] = [
+        bits(u32::from(c.hud_apart) | u32::from(c.has_ui) << 1),
+        0.0,
+        0.0,
+        0.0,
+    ];
     Params(g)
 }
 
@@ -483,6 +583,10 @@ pub(crate) struct View {
     prep: ID3D12PipelineState,
     panorama: ID3D12PipelineState,
     view: ID3D12PipelineState,
+    hud: ID3D12PipelineState,
+    coverage: ID3D12PipelineState,
+    /// Each picture slot's coverage of its middle by the interface (1x1).
+    covers: [ID3D12Resource; 2],
     views: ID3D12DescriptorHeap,
     step: u32,
     targets: ID3D12DescriptorHeap,
@@ -548,7 +652,7 @@ impl View {
         use windows::core::s;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            NumDescriptors: 5,
+            NumDescriptors: 8,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
@@ -608,6 +712,8 @@ impl View {
         let prep_ps = crate::host::compile(SOURCE, s!("prep"), s!("ps_5_1"))?;
         let pano_ps = crate::host::compile(SOURCE, s!("panorama"), s!("ps_5_1"))?;
         let view_ps = crate::host::compile(SOURCE, s!("view"), s!("ps_5_1"))?;
+        let hud_ps = crate::host::compile(SOURCE, s!("hud"), s!("ps_5_1"))?;
+        let cover_ps = crate::host::compile(SOURCE, s!("coverage"), s!("ps_5_1"))?;
         // SAFETY: descriptions point at live data through each call; the
         // blob's bytes are used before it is dropped.
         unsafe {
@@ -655,17 +761,19 @@ impl View {
             let prep = pipeline(&prep_ps, DXGI_FORMAT_R32_FLOAT)?;
             let panorama = pipeline(&pano_ps, PANORAMA_FORMAT)?;
             let view = pipeline(&view_ps, format)?;
+            let hud = pipeline(&hud_ps, format)?;
+            let coverage = pipeline(&cover_ps, DXGI_FORMAT_R32_FLOAT)?;
             let views: ID3D12DescriptorHeap =
                 device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: 5,
+                    NumDescriptors: 8,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     NodeMask: 0,
                 })?;
             let targets: ID3D12DescriptorHeap =
                 device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                    NumDescriptors: 3,
+                    NumDescriptors: 5,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
                     NodeMask: 0,
                 })?;
@@ -677,6 +785,10 @@ impl View {
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             let event = CreateEventW(None, false, false, None)?;
             let pano = committed(device, PANORAMA, PANORAMA_FORMAT)?;
+            let covers = [
+                committed(device, (1, 1), DXGI_FORMAT_R32_FLOAT)?,
+                committed(device, (1, 1), DXGI_FORMAT_R32_FLOAT)?,
+            ];
             Ok(View {
                 device: device.clone(),
                 queue: queue.clone(),
@@ -689,6 +801,9 @@ impl View {
                 prep,
                 panorama,
                 view,
+                hud,
+                coverage,
+                covers,
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                 rtv_step: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
@@ -728,6 +843,9 @@ impl View {
     /// Records the eyes of `picture` into `image` (a swapchain image in the
     /// render target state), with its distances and the panorama made
     /// first if the picture is new, and submits them. `picture` has depth.
+    /// With `hud` (another swapchain image in the render target state, and
+    /// its size), the picture's interface alone is drawn into it too
+    /// (`picture` must have the colour without the interface).
     pub(crate) fn draw(
         &mut self,
         picture: &Picture,
@@ -735,6 +853,7 @@ impl View {
         image: &ID3D12Resource,
         eyes: &[Eye],
         slot: usize,
+        hud: Option<(&ID3D12Resource, (u32, u32))>,
     ) -> windows::core::Result<()> {
         let slot = slot.min(1);
         let Some(depth) = picture.depth.as_ref() else {
@@ -772,11 +891,22 @@ impl View {
                     .CreateShaderResourceView(texture, Some(&view), cpu);
             }
         };
+        let common = &Common {
+            has_ui: picture.interface.is_some(),
+            ..*common
+        };
+        let cover = self.covers[slot].clone();
         srv(&picture.texture, picture.format, 0);
         srv(bare, picture.format, 1);
         srv(&depth.texture, depth.view_format, 2);
         srv(&zmap, DXGI_FORMAT_R32_FLOAT, 3);
         srv(&self.pano, PANORAMA_FORMAT, 4);
+        srv(&picture.texture, picture.format, 5);
+        match &picture.interface {
+            Some((ui, format)) => srv(ui, *format, 6),
+            None => srv(bare, picture.format, 6),
+        }
+        srv(&cover, DXGI_FORMAT_R32_FLOAT, 7);
         let rtv = |texture: &ID3D12Resource, format: DXGI_FORMAT, at: u32| {
             let view = D3D12_RENDER_TARGET_VIEW_DESC {
                 Format: format,
@@ -800,12 +930,18 @@ impl View {
         let image_target = rtv(image, self.format, 0);
         let z_target = rtv(&zmap, DXGI_FORMAT_R32_FLOAT, 1);
         let pano_target = rtv(&self.pano, PANORAMA_FORMAT, 2);
+        let hud_target = hud.map(|(texture, size)| (rtv(texture, self.format, 3), size));
+        let cover_target = rtv(&cover, DXGI_FORMAT_R32_FLOAT, 4);
+
         // What the picture's passes read, once each.
         let mut sources = vec![picture.texture.clone()];
         if !sources.iter().any(|t| t.as_raw() == bare.as_raw()) {
             sources.push(bare.clone());
         }
         sources.push(depth.texture.clone());
+        if let Some((ui, _)) = &picture.interface {
+            sources.push(ui.clone());
+        }
         let whole = |list: &ID3D12GraphicsCommandList, size: (u32, u32)| {
             // SAFETY: an open list.
             unsafe {
@@ -851,6 +987,22 @@ impl View {
             list.ResourceBarrier(&to_read);
             let constants = params(common, None);
             list.SetGraphicsRoot32BitConstants(1, PARAMS, std::ptr::from_ref(&constants).cast(), 0);
+            if fresh && common.hud_apart {
+                list.ResourceBarrier(&[transition(
+                    &cover,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                )]);
+                list.SetPipelineState(&self.coverage);
+                list.OMSetRenderTargets(1, Some(&cover_target), false, None);
+                whole(list, (1, 1));
+                list.DrawInstanced(3, 1, 0, 0);
+                list.ResourceBarrier(&[transition(
+                    &cover,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
             if fresh {
                 list.ResourceBarrier(&[transition(
                     &zmap,
@@ -900,6 +1052,11 @@ impl View {
                     D3D12_RESOURCE_STATE_COMMON,
                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                 ),
+                transition(
+                    &cover,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                ),
             ]);
             list.SetPipelineState(&self.view);
             list.OMSetRenderTargets(1, Some(&image_target), false, None);
@@ -928,7 +1085,14 @@ impl View {
                 }]);
                 list.DrawInstanced(3, 1, 0, 0);
             }
+            if let Some((target, size)) = hud_target {
+                list.SetPipelineState(&self.hud);
+                list.OMSetRenderTargets(1, Some(&target), false, None);
+                whole(list, size);
+                list.DrawInstanced(3, 1, 0, 0);
+            }
             let mut to_rest: Vec<_> = sources
+
                 .iter()
                 .map(|t| {
                     transition(
@@ -948,6 +1112,12 @@ impl View {
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                 D3D12_RESOURCE_STATE_COMMON,
             ));
+            to_rest.push(transition(
+                &cover,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+            ));
+
             list.ResourceBarrier(&to_rest);
             list.Close()?;
             self.queue
@@ -1010,6 +1180,8 @@ mod tests {
             axes: [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
             fill: 0.6,
             picture: [3840.0, 2160.0],
+            hud_apart: false,
+            has_ui: false,
         };
         let eye = Eye {
             rect: [0, 0, 10, 10],
