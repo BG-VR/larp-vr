@@ -71,9 +71,7 @@ const MARGIN: f32 = 5.0;
 /// The vertical field of view the game camera is to have now, if larp
 /// changes it: only while `immersive` is shown.
 fn target() -> Option<f32> {
-    use super::{IMMERSIVE, SHOWING};
-    if !(super::active() && IMMERSIVE.load(Ordering::Relaxed) && SHOWING.load(Ordering::Relaxed))
-        || super::testing(super::Test::Fov)
+    if !super::immersive_shown() || super::testing(super::Test::Fov)
     {
         return None;
     }
