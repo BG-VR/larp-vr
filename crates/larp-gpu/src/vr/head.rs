@@ -11,6 +11,7 @@
 //! towards the head's, so that a pitch the title clamped, or a stick that
 //! moved it, does not leave the two apart for good.
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -46,6 +47,11 @@ struct Look {
     /// (what its camera of that frame was turned to).
     last: Option<Head>,
     given: Option<Head>,
+    /// The heading handed to the title in all (radians), the asks counted,
+    /// and the last few asks: `(count, the head then, handed by then)`.
+    handed: f64,
+    asks_made: u64,
+    asks: VecDeque<(u64, Option<Head>, f64)>,
 }
 
 static LOOK: Mutex<Look> = Mutex::new(Look {
@@ -59,7 +65,35 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     seen_any: false,
     last: None,
     given: None,
+    handed: 0.0,
+    asks_made: 0,
+    asks: VecDeque::new(),
 });
+
+/// The title's asks for the look so far (the newest's count).
+pub(crate) fn asks_made() -> u64 {
+    held(&LOOK).asks_made
+}
+
+/// Ask number `n`, if still kept: the head then and the heading handed to
+/// the title by then (radians, in all).
+pub(crate) fn ask(n: u64) -> Option<(Option<Head>, f64)> {
+    held(&LOOK)
+        .asks
+        .iter()
+        .find(|(k, _, _)| *k == n)
+        .map(|&(_, head, handed)| (head, handed))
+}
+
+fn asked(look: &mut Look, heading: f32) {
+    look.handed += f64::from(heading);
+    look.asks_made += 1;
+    let entry = (look.asks_made, look.last, look.handed);
+    look.asks.push_back(entry);
+    if look.asks.len() > 16 {
+        look.asks.pop_front();
+    }
+}
 
 /// The title's own camera pitch at its last upscaler dispatch (radians,
 /// f32 bits; NaN: not known).
@@ -151,6 +185,7 @@ pub(crate) fn take_look(block: usize) -> Option<(f32, f32)> {
         look.given_heading = look.heading;
         look.given_pitch = look.pitch;
         look.latch = (block, Some(now), 0.0, 0.0);
+        asked(&mut look, 0.0);
         return Some((0.0, 0.0));
     }
     let heading = look.heading - look.given_heading;
@@ -167,6 +202,8 @@ pub(crate) fn take_look(block: usize) -> Option<(f32, f32)> {
     }
     let turn = (heading as f32, pitch as f32);
     look.latch = (block, Some(now), turn.0, turn.1);
+    asked(&mut look, turn.0);
+
     Some(turn)
 }
 

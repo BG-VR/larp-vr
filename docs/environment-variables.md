@@ -123,6 +123,8 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_VR_CONTROLLERS` | `0`, `1` | `1` | VR: the headset's controllers are the game's gamepad (pad slot 0), with rumble. Steam Frame controllers have every Xbox control in place; Touch-style ones have no d-pad or View. Rebind in SteamVR. See `docs/vr.md`. |
 | `LARP_VR_FILL` | `0`, `1` | `1` | `immersive` mode: the parts of your view outside the game's picture show what it last showed there (dimmed) instead of black. |
 | `LARP_VR_FILL_DIM` | `0..1` | `0.6` | `immersive` mode: brightness of that fill. |
+| `LARP_VR_PREDICT` | `1`, `move`, `0` | `1` | `immersive` mode: between the game's frames, the eyes are drawn from where its camera will be by then (its speed and turn rate over the last few frames, your head's motion left out), so the game's own camera motion stays smooth at a low frame rate. `move`: place only, no turns. |
+| `LARP_VR_PREDICT_MAX` | seconds, `0..0.25` | `0.1` | `immersive` mode: the farthest ahead it predicts. |
 
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |
