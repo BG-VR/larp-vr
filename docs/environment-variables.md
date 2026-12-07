@@ -115,7 +115,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_VR_EYE_SCALE` | `0.3..1.5` | `0.7` | `immersive` mode: each eye's drawing, times the runtime's recommended size. |
 | `LARP_VR_RECENTER_DELAY` | seconds, `0..10` | `3` | `F11` recentres after this countdown (a beep each second). |
 | `LARP_VR_STEREO` | `hybrid`, `alternate`, `depth` | `hybrid` | `immersive` mode: the game draws each eye in turn by moving its camera (build 1.0.2.1); `hybrid` shows each eye the newest frame with gaps from its own last, `alternate` only its own; `depth` makes both eyes from each frame's depth. |
-| `LARP_VR_CONTROLLERS` | `0`, `1` | `1` | VR: the headset's controllers are the game's gamepad (pad slot 0), with rumble. Steam Frame controllers have every Xbox control in place; Touch-style ones have no d-pad or View. Rebind in SteamVR. See `docs/vr.md`. |
+| `LARP_VR_CONTROLLERS` | `0`, `1` | `1` | VR: the headset's controllers are the game's gamepad (pad slot 0, connected from the start), with rumble. Steam Frame controllers have every Xbox control in place; Touch-style ones have no d-pad or View. Rebind in SteamVR. See `docs/vr.md`. |
 | `LARP_VR_FILL` | `0`, `1` | `1` | `immersive` mode: the parts of your view outside the game's picture show what it last showed there (dimmed) instead of black. |
 | `LARP_VR_FILL_DIM` | `0..1` | `0.6` | `immersive` mode: brightness of that fill. |
 | `LARP_VR_PREDICT` | `1`, `move`, `0` | `1` | `immersive` mode: between the game's frames, the eyes are drawn from where its camera will be by then (its speed and turn rate over the last few frames, your head's motion left out), so the game's own camera motion stays smooth at a low frame rate. `move`: place only, no turns. |

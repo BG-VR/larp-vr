@@ -1,6 +1,13 @@
 //! The VR headset's controllers as host pad slot 0 (`larp_gpu::vr::pad`):
 //! merged into the pad there, if one is, else the pad there. The title's
 //! rumble on that slot goes to them too.
+//!
+//! Slot 0 stays connected all along while the controllers are wanted, at
+//! rest while they give no reading: readings stop whenever the headset
+//! loop stalls a moment (loading) or the session isn't focused, and a pad
+//! coming and going in its place (the keyboard's stand-in pad while none is
+//! there) is the title's pad unplugged, its "controller disconnected"
+//! screen.
 
 use super::{PadState, Rumbler, Source};
 use larp_gpu::vr::pad;
@@ -10,7 +17,7 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
     if !pad::wanted() {
         return host;
     }
-    tracing::info!("host pads: the VR controllers are pad slot 0 while they are active");
+    tracing::info!("host pads: the VR controllers are pad slot 0, connected all along");
     Box::new(Controllers { host })
 }
 
@@ -24,10 +31,7 @@ impl Source for Controllers {
         if slot != 0 {
             return host;
         }
-        match pad::pad() {
-            Some(vr) => Some(merged(host.unwrap_or_default(), &vr)),
-            None => host,
-        }
+        Some(at_slot_0(host, pad::pad().as_ref()))
     }
 
     fn keys(&mut self) -> Vec<super::KeyState> {
@@ -42,6 +46,15 @@ impl Source for Controllers {
                 pad::rumble(low, high);
             }
         })
+    }
+}
+
+/// Slot 0: the pad there and the controllers, either missing at rest.
+fn at_slot_0(host: Option<PadState>, vr: Option<&pad::Pad>) -> PadState {
+    let host = host.unwrap_or_default();
+    match vr {
+        Some(vr) => merged(host, vr),
+        None => host,
     }
 }
 
@@ -95,6 +108,21 @@ mod tests {
         assert_eq!(m.left_trigger, 0.9);
         assert_eq!((m.left_x, m.left_y), (0.5, 0.0));
         assert_eq!((m.right_x, m.right_y), (0.0, -1.0));
+    }
+
+    #[test]
+    fn slot_0_stays_connected_without_a_reading() {
+        assert_eq!(at_slot_0(None, None), PadState::default());
+        let host = PadState {
+            buttons: super::super::B,
+            ..PadState::default()
+        };
+        assert_eq!(at_slot_0(Some(host), None), host);
+        let vr = pad::Pad {
+            buttons: pad::buttons::A,
+            ..pad::Pad::default()
+        };
+        assert_eq!(at_slot_0(None, Some(&vr)).buttons, super::super::A);
     }
 
     #[test]
