@@ -88,6 +88,16 @@ pub fn predict_riding_from(riding: fn() -> bool) {
     motion::riding_from(riding);
 }
 
+/// Where `immersive` asks whether the title's camera is on the player
+/// (its gameplay camera, in play): the screen shows while it is not (cut
+/// scenes, scripted cameras, loading), as for menus. From `larp-hle`
+/// (`vehicle`), which reads the title's camera directors; without it, the
+/// title's asks for the look tell instead.
+pub fn camera_on_player_from(on: fn() -> bool) {
+    let _ = CAMERA_ON_PLAYER.set(on);
+}
+static CAMERA_ON_PLAYER: OnceLock<fn() -> bool> = OnceLock::new();
+
 /// Whether VR output was asked for (`LARP_VR=1`).
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -142,8 +152,21 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static IMMERSIVE: AtomicBool = AtomicBool::new(false);
 /// The session shows something: presents copy their picture for it.
 static SHOWING: AtomicBool = AtomicBool::new(false);
+/// `immersive`, with the title's camera off the player (cut scenes,
+/// loading): the screen shows instead ([`OffPlayer`]).
+static OFF_PLAYER: AtomicBool = AtomicBool::new(false);
 /// Put the screen in front of the head again at the next headset frame.
 static RECENTER: AtomicBool = AtomicBool::new(false);
+
+/// Whether `immersive` is shown now: the session shows something and the
+/// title's camera is on the player. The title's camera is changed for it
+/// (field of view, the eyes in turn, the head's place) only then.
+pub(crate) fn immersive_shown() -> bool {
+    active()
+        && IMMERSIVE.load(Ordering::Relaxed)
+        && SHOWING.load(Ordering::Relaxed)
+        && !OFF_PLAYER.load(Ordering::Relaxed)
+}
 
 /// Put the screen in front of where the head looks now (F11 in the
 /// headset's window, or a call of the layer's).
@@ -1454,6 +1477,7 @@ fn run(
     // Where the screen stands in the room: the head's place and heading
     // when it was last put in front of it.
     let mut anchor: Option<xr::Posef> = None;
+    let mut off_player = OffPlayer::default();
     loop {
         while let Some(event) = instance
             .poll_event(&mut events)
@@ -1570,7 +1594,25 @@ fn run(
         let deep = held(&PUBLISHED)
             .clone()
             .filter(|p| settings.three_d && p.depth.is_some() && p.frame.is_some());
-        if let (true, Some(picture), Some(at)) = (immersive, deep, head_now) {
+        // Cut scenes, scripted cameras and loading (the title's camera off
+        // the player): the screen, as for menus. Told by the title's camera
+        // directors; else by whether the title asks for the head's turn.
+        let on_player = off_player.update(
+            immersive,
+            match CAMERA_ON_PLAYER.get() {
+                Some(on) => Some(on()),
+                None if settings.head_look && head::asks_made() > 0 => {
+                    deep.as_ref().and_then(|p| p.frame).map(|f| f.head_live)
+                }
+                None => Some(true),
+            },
+        );
+        if on_player.back {
+            if let Some(Some(v)) = immersive_view.as_mut() {
+                v.forget();
+            }
+        }
+        if let (true, true, Some(picture), Some(at)) = (immersive, on_player.on, deep, head_now) {
             if immersive_view.is_none() {
                 immersive_view = Some(match view::View::new(device, queue, format) {
                     Ok(v) => Some(v),
@@ -2175,6 +2217,56 @@ fn decode_mode(format: DXGI_FORMAT) -> u32 {
     }
 }
 
+/// Whether the title's camera is on the player, in `immersive`
+/// ([`camera_on_player_from`], else `head::live`). Off after a moment
+/// without, so a blend or a slow frame does not show the screen; on again
+/// at once.
+#[derive(Default)]
+struct OffPlayer {
+    since: Option<std::time::Instant>,
+    off: bool,
+}
+
+/// [`OffPlayer::update`]'s answer.
+struct OnPlayer {
+    /// The title's camera is on the player: `immersive` is drawn.
+    on: bool,
+    /// It has just come back to the player.
+    back: bool,
+}
+
+impl OffPlayer {
+    /// The camera is off the player this long before the screen shows.
+    const AFTER: Duration = Duration::from_millis(250);
+
+    /// At a headset frame: `live`, whether the title's camera is on the
+    /// player (`None`: not known now, left as it was).
+    fn update(&mut self, immersive: bool, live: Option<bool>) -> OnPlayer {
+        let was = self.off;
+        if !immersive {
+            self.since = None;
+            self.off = false;
+        } else if let Some(live) = live {
+            if live {
+                self.since = None;
+                self.off = false;
+            } else {
+                let since = *self.since.get_or_insert_with(std::time::Instant::now);
+                self.off |= since.elapsed() >= Self::AFTER;
+            }
+        }
+        if self.off != was {
+            tracing::info!(off = self.off, "VR: the game's camera is {} the player", if self.off { "off" } else { "back on" });
+            println!(
+                "vr             {}",
+                if self.off { "camera off the player (cut scene, loading): the screen" } else { "camera on the player: immersive" }
+            );
+        }
+        OFF_PLAYER.store(self.off, Ordering::Relaxed);
+        OnPlayer { on: !self.off, back: was && !self.off }
+    }
+}
+
 /// The two eyes of the immersive drawing, each `eye` big side by side,
 /// from the headset's located `views` (in the room): their turn relative
 /// to the frame's camera (which looked along `source`), and their place
@@ -2439,6 +2531,26 @@ impl Chain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_screen_shows_once_the_camera_is_a_while_off_the_player() {
+        let mut off = OffPlayer::default();
+        // A slow frame: still immersive.
+        assert!(off.update(true, Some(false)).on);
+        // Not known now: left as it was.
+        assert!(off.update(true, None).on);
+        std::thread::sleep(OffPlayer::AFTER + Duration::from_millis(50));
+        let now = off.update(true, Some(false));
+        assert!(!now.on && !now.back);
+        assert!(OFF_PLAYER.load(Ordering::Relaxed));
+        // Back on the player: immersive at once, its drawing started over.
+        let now = off.update(true, Some(true));
+        assert!(now.on && now.back);
+        assert!(!OFF_PLAYER.load(Ordering::Relaxed));
+        // In `screen`, never off.
+        std::thread::sleep(OffPlayer::AFTER + Duration::from_millis(50));
+        assert!(off.update(false, Some(false)).on);
+    }
 
     #[test]
     fn immersive_eyes_sit_where_the_head_is_from_the_camera() {

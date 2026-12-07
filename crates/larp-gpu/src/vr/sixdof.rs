@@ -129,22 +129,12 @@ pub(super) fn set_eyes(eyes: [[f32; 3]; 2]) {
 
 /// Whether the title draws the eyes in turn now.
 pub(super) fn alternating() -> bool {
-    use super::{IMMERSIVE, SHOWING};
-    super::active()
-        && super::settings().stereo != super::Stereo::Depth
-        && super::settings().three_d
-        && IMMERSIVE.load(Ordering::Relaxed)
-        && SHOWING.load(Ordering::Relaxed)
+    super::settings().stereo != super::Stereo::Depth && super::settings().three_d && super::immersive_shown()
 }
 
 /// Whether the head's place moves the title's camera now.
 fn placing() -> bool {
-    use super::{IMMERSIVE, SHOWING};
-    super::active()
-        && super::settings().six_dof == SixDof::Camera
-        && !super::testing(super::Test::Camera)
-        && IMMERSIVE.load(Ordering::Relaxed)
-        && SHOWING.load(Ordering::Relaxed)
+    super::settings().six_dof == SixDof::Camera && !super::testing(super::Test::Camera) && super::immersive_shown()
 }
 
 /// Whether the title's camera is to be moved now.

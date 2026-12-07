@@ -216,6 +216,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
     if vr {
         larp_gpu::vr::predict_riding_from(|| seat() != Seat::None);
+        larp_gpu::vr::camera_on_player_from(camera_on_player);
         if larp_gpu::vr::aim::wanted() {
             crate::aimtarget::start(base);
         }
@@ -435,6 +436,28 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
             (false, "gameplay")
         }
     }
+}
+
+/// Whether the title's camera is its gameplay one, on the local player: in
+/// play, and no other camera director (cut scene, script, cinematic)
+/// rendering. VR `immersive` shows the screen otherwise.
+fn camera_on_player() -> bool {
+    static LAST: AtomicU8 = AtomicU8::new(0);
+    let base = BASE.load(Ordering::Acquire);
+    let (on, director) = if base == 0 {
+        (true, "unknown")
+    } else if !in_play(base) {
+        (false, "out_of_play")
+    } else {
+        // SAFETY: `BASE` is set only for build 1.0.2.1; all director globals lie in `.data`.
+        let (other, director) = unsafe { cinematic_camera_active_in(base) };
+        (!other, director)
+    };
+    let code = 1 + u8::from(on);
+    if LAST.swap(code, Ordering::Relaxed) != code {
+        tracing::info!(on, director, "VR: the game's camera director changed");
+    }
+    on
 }
 
 /// Returns `true` when the title's Cinematic Camera (or another non-gameplay camera
