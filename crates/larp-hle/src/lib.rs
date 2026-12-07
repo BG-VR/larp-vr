@@ -28,6 +28,8 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod aimtarget;
+pub mod arms;
 pub mod firstperson;
 mod host;
 pub mod mousehook;

@@ -98,6 +98,10 @@ fn asked(look: &mut Look, heading: f32) {
 /// The title's own camera pitch at its last upscaler dispatch (radians,
 /// f32 bits; NaN: not known).
 static TITLE_PITCH: AtomicU32 = AtomicU32::new(0x7fc0_0000);
+/// The turn from the room to the world at the title's last upscaler
+/// dispatch (its camera's heading less the head's it was turned to,
+/// radians), and when.
+static TITLE_TURN: Mutex<Option<(f32, Instant)>> = Mutex::new(None);
 
 /// The title stops asking for a while (menus, the map, cut scenes): what
 /// the head did meanwhile is not handed over afterwards.
@@ -157,6 +161,23 @@ pub(crate) fn title_camera(matrix: &[[f32; 4]; 4]) {
     let pitch = (-back[2]).clamp(-1.0, 1.0).asin();
     let pitch = if pitch.is_finite() { pitch } else { f32::NAN };
     TITLE_PITCH.store(pitch.to_bits(), Ordering::Relaxed);
+    // The camera's heading (its forward, -back, from above), less the
+    // head's it was turned to.
+    let heading = (-back[1]).atan2(-back[0]);
+    let turned_to = given().or_else(latest);
+    if let Some(head) = turned_to.filter(|_| heading.is_finite() && back[0].hypot(back[1]) > 1e-3) {
+        let turn = heading - heading_pitch(head.pose.orientation).0;
+        *held(&TITLE_TURN) = Some((turn, Instant::now()));
+    }
+}
+
+/// The turn from the room to the world (radians, counter-clockwise from
+/// above), from the title's camera at its last upscaler dispatch, if
+/// lately: a heading in the room plus it is the world's.
+pub(crate) fn title_turn() -> Option<f32> {
+    held(&TITLE_TURN)
+        .filter(|(_, at)| at.elapsed() < Duration::from_millis(250))
+        .map(|(turn, _)| turn)
 }
 
 /// Whether the title asked for the look lately: the head turns its camera.

@@ -206,6 +206,12 @@ pub(super) fn to_world(
     ])
 }
 
+/// The title's game camera as last given (in the world: moved by the head,
+/// if it was).
+pub(super) fn last_camera() -> Option<[f32; 3]> {
+    held(&GIVEN).back().map(|g| g.world)
+}
+
 /// From the title's camera frame, on its thread: the position to give it
 /// instead of `position` (within its sector, which is at `sector` in the
 /// world's x and y), if larp moves it now.

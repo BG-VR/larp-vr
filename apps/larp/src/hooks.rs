@@ -1706,7 +1706,152 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
     if larp_hle::vr::sixdof::wanted() {
         camera_apply_hook(blake3_hex, base);
     }
+    if larp_hle::vr::aim::wanted() {
+        shot_vector_hook(blake3_hex, base);
+        gun_attach_hook(blake3_hex, base);
+        palette_build_hook(blake3_hex, base);
+    }
     true
+}
+
+/// The title's `shot_vector` as it was.
+static SHOT_VECTOR: AtomicUsize = AtomicUsize::new(0);
+
+/// The title's `palette_build` as it was.
+static PALETTE_BUILD: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `palette_build(skeleton, out, flags, remap, count, b, b)`
+/// (title+0x4E332B0): the same, with the player's arms posed onto the
+/// controllers for it (`larp_hle::arms`).
+extern "system" fn palette_build(skeleton: usize, out: usize, flags: u32, remap: usize, count: u16, b6: u8, b7: u8) -> usize {
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, with this signature.
+    let original: extern "system" fn(usize, usize, u32, usize, u16, u8, u8) -> usize =
+        unsafe { std::mem::transmute(PALETTE_BUILD.load(Ordering::Acquire)) };
+    let saved = larp_hle::arms::before(skeleton, out);
+    let r = original(skeleton, out, flags, remap, count, b6, b7);
+    larp_hle::arms::after(saved);
+    r
+}
+
+/// The title's `gun_attach` as it was.
+static GUN_ATTACH: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `gun_attach(entity, out, flag) -> bool` (title+0x4FAA1D0):
+/// the same, then, when it gave a matrix, `larp_hle::aimtarget::gun_placed`.
+extern "system" fn gun_attach(entity: usize, out: *mut [[f32; 4]; 4], flag: u8) -> u8 {
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, with this signature.
+    let original: extern "system" fn(usize, *mut [[f32; 4]; 4], u8) -> u8 =
+        unsafe { std::mem::transmute(GUN_ATTACH.load(Ordering::Acquire)) };
+    let r = original(entity, out, flag);
+    if r != 0 {
+        larp_hle::aimtarget::gun_placed(entity, out);
+    }
+    r
+}
+
+fn gun_attach_hook(blake3_hex: &str, base: usize) {
+    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.gun_attach) else {
+        println!("vr             the gun on the controller: no gun_attach for this build");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, gun_attach as *const () as usize, &GUN_ATTACH) } {
+        Ok(()) => tracing::info!("hook: gun_attach at title+{:#x} (VR gun on the controller)", f.rva),
+        Err(e) => println!("vr             the gun on the controller: gun_attach at title+{:#x} not placed: {e}", f.rva),
+    }
+}
+
+/// The title's `palette_build_too` as it was.
+static PALETTE_BUILD_TOO: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `palette_build_too(out, skeleton, remap, count, flag)`
+/// (title+0x534D620): the same, with the arms posed as for `palette_build`.
+extern "system" fn palette_build_too(out: usize, skeleton: usize, remap: usize, count: u32, flag: u8) -> usize {
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, with this signature.
+    let original: extern "system" fn(usize, usize, usize, u32, u8) -> usize =
+        unsafe { std::mem::transmute(PALETTE_BUILD_TOO.load(Ordering::Acquire)) };
+    let saved = larp_hle::arms::before(skeleton, out);
+    let r = original(out, skeleton, remap, count, flag);
+    larp_hle::arms::after(saved);
+    r
+}
+
+fn palette_build_hook(blake3_hex: &str, base: usize) {
+    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.palette_build) else {
+        println!("vr             the hands on the controllers: no palette_build for this build");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, palette_build as *const () as usize, &PALETTE_BUILD) } {
+        Ok(()) => tracing::info!("hook: palette_build at title+{:#x} (VR hands)", f.rva),
+        Err(e) => println!("vr             the hands on the controllers: palette_build at title+{:#x} not placed: {e}", f.rva),
+    }
+    if let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.palette_build_too) {
+        // SAFETY: as above.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, palette_build_too as *const () as usize, &PALETTE_BUILD_TOO) } {
+            Ok(()) => tracing::info!("hook: palette_build_too at title+{:#x} (VR hands)", f.rva),
+            Err(e) => println!("vr             the hands on the controllers: palette_build_too at title+{:#x} not placed: {e}", f.rva),
+        }
+    }
+}
+
+/// In place of `shot_vector(weapon_info, shooter, matrix, start, end, six
+/// flags)` (title+0x103BC40): the same, and for the local player in VR
+/// `immersive` first person, its start and end along the right controller
+/// instead (`larp_hle::vr::aim`).
+#[allow(clippy::too_many_arguments)]
+extern "system" fn shot_vector(
+    info: usize,
+    shooter: usize,
+    matrix: usize,
+    start: *mut [f32; 4],
+    end: *mut [f32; 4],
+    f6: u8,
+    f7: u8,
+    f8: u8,
+    f9: u8,
+    f10: u8,
+    f11: u8,
+) -> u32 {
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, with this signature.
+    let original: extern "system" fn(usize, usize, usize, *mut [f32; 4], *mut [f32; 4], u8, u8, u8, u8, u8, u8) -> u32 =
+        unsafe { std::mem::transmute(SHOT_VECTOR.load(Ordering::Acquire)) };
+    let r = original(info, shooter, matrix, start, end, f6, f7, f8, f9, f10, f11);
+    if shooter != 0
+        && !start.is_null()
+        && !end.is_null()
+        && larp_hle::vehicle::local_player() == Some(shooter)
+        && larp_hle::firstperson::on()
+    {
+        // SAFETY: the title's two vectors, just written by its function.
+        unsafe {
+            let (s, e) = (start.read_unaligned(), end.read_unaligned());
+            if let Some((from, to)) = larp_hle::vr::aim::shot([s[0], s[1], s[2]], [e[0], e[1], e[2]]) {
+                start.write_unaligned([from[0], from[1], from[2], s[3]]);
+                end.write_unaligned([to[0], to[1], to[2], e[3]]);
+            }
+        }
+    }
+    r
+}
+
+fn shot_vector_hook(blake3_hex: &str, base: usize) {
+    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.shot_vector) else {
+        println!("vr             weapons aim with the camera: no shot_vector for this build");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, shot_vector as *const () as usize, &SHOT_VECTOR) } {
+        Ok(()) => tracing::info!("hook: shot_vector at title+{:#x} (VR controller aiming)", f.rva),
+        Err(e) => println!("vr             weapons aim with the camera: shot_vector at title+{:#x} not placed: {e}", f.rva),
+    }
 }
 
 /// The title's `viewport_perspective` as it was.

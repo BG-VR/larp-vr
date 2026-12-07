@@ -40,12 +40,13 @@ Texture2D<float4> pano : register(t4);
 Texture2D<float4> shown : register(t5);
 // The interface alone, as the title blends it (premultiplied; `HAS_UI`).
 Texture2D<float4> ui : register(t6);
-// How much of the picture's middle the interface covers (one value).
-Texture2D<float> cover : register(t7);
+// How much of the picture's middle the interface covers (x), and where the
+// right controller's ray meets the picture (yz; w: 1 if it does).
+Texture2D<float4> cover : register(t7);
 SamplerState smooth : register(s0);
 SamplerState around : register(s1);
 cbuffer Params : register(b0) {
-    float4 g[13];
+    float4 g[15];
 };
 #define MODE asuint(g[0].x)
 #define PAPER_WHITE g[0].y
@@ -79,6 +80,13 @@ cbuffer Params : register(b0) {
 // surface it marks.
 #define HUD_APART ((FLAGS & 1u) != 0u)
 #define HAS_UI ((FLAGS & 2u) != 0u)
+// The right controller's ray in the camera's space (its place, scaled
+// metres; its direction), while it steers the title's aim: the crosshair
+// (the interface in a small square at the picture's middle) is moved to
+// where it meets the picture.
+#define AIM_ON (g[13].w > 0.5)
+#define AIM_O g[13].xyz
+#define AIM_D g[14].xyz
 static const float PI = 3.14159265;
 
 struct Corner {
@@ -164,20 +172,124 @@ bool panel_region(float2 uv) {
 // A menu (pause menu, map, weapon wheel): the interface covers much of the
 // picture's middle; all of it goes to the panel then.
 bool menu() {
-    return cover.Load(int3(0, 0, 0)) > 0.3;
+    return cover.Load(int3(0, 0, 0)).x > 0.3;
 }
 bool on_panel(float2 uv) {
     return HUD_APART && (panel_region(uv) || menu());
 }
+// Half the crosshair's square, in the picture's pixels: room for it as it
+// spreads while shooting.
+float crosshair_half() {
+    return 0.08 * PIC.y;
+}
+// How big the crosshair is drawn where the controller points, of its size
+// in the picture.
+static const float CROSSHAIR_SCALE = 0.25;
 // The scene's colour at `uv`.
 float3 scene_at(float2 uv) {
     float3 f = full.SampleLevel(smooth, uv, 0).rgb;
     float3 b = bare.SampleLevel(smooth, uv, 0).rgb;
-    return on_panel(uv) ? b : f;
+    if (on_panel(uv)) {
+        return b;
+    }
+    if (AIM_ON && HUD_APART) {
+        float4 aim = cover.Load(int3(0, 0, 0));
+        if (aim.w > 0.5) {
+            float half_ = crosshair_half();
+            // The middle's square: the scene without it.
+            float3 here = all(abs((uv - 0.5) * PIC) < half_) ? b : f;
+            // Where the controller points: the crosshair (what the
+            // interface has in the middle's square), smaller, over the
+            // scene: of 4x4 points of the picture's square under this
+            // pixel, those the interface covers, blended by how many.
+            float2 from_aim = (uv - aim.yz) * PIC;
+            if (all(abs(from_aim) < half_ * CROSSHAIR_SCALE)) {
+                float2 src = 0.5 + from_aim / CROSSHAIR_SCALE / PIC;
+                float step_ = 0.25 / CROSSHAIR_SCALE;
+                float3 sum = float3(0.0, 0.0, 0.0);
+                float n = 0.0;
+                [unroll] for (uint j = 0u; j < 4u; j++) {
+                    [unroll] for (uint i = 0u; i < 4u; i++) {
+                        float2 at = src + (float2(i, j) - 1.5) * step_ / PIC;
+                        float3 sf = full.SampleLevel(smooth, at, 0).rgb;
+                        float3 apart = abs(sf - bare.SampleLevel(smooth, at, 0).rgb);
+                        if (max(apart.r, max(apart.g, apart.b)) > 4.0 / 255.0) {
+                            sum += sf;
+                            n += 1.0;
+                        }
+                    }
+                }
+                if (n > 0.0) {
+                    return lerp(here, sum / n, n / 16.0);
+                }
+            }
+            return here;
+        }
+    }
+    return f;
 }
 
-// Cover: how much of the picture's middle the interface covers.
-float coverage(Corner c) : SV_Target {
+bool projected(float3 v, out float2 uv);
+
+// Whether the controller's ray's point at distance `t` is at or behind the
+// picture's surface there (from the title's depth).
+bool aim_behind(float t, out float2 uv, out bool inside) {
+    float3 p = AIM_O + normalize(AIM_D) * t;
+    inside = projected(p, uv);
+    if (!inside) {
+        return false;
+    }
+    int2 at = int2(min(uv * RENDER, RENDER - 1.0));
+    return -p.z >= distance_at(depth.Load(int3(at, 0)));
+}
+
+// Where the controller's ray meets the picture: its first point behind the
+// surface, coming from in front of it (not behind a near thing, as the gun
+// and hands are), from a metre out; else, far off, its direction.
+bool aim_uv(out float2 uv) {
+    uv = float2(0.5, 0.5);
+    const uint STEPS = 96u;
+    // In inverse distance, a metre to some kilometres.
+    float last = 1.0;
+    bool front = false;
+    [loop] for (uint i = 0u; i < STEPS; i++) {
+        float f = 1.0 - float(i) / float(STEPS);
+        float w = max(f * f, 1e-4);
+        float2 at;
+        bool inside;
+        bool behind_ = aim_behind(1.0 / w, at, inside);
+        if (behind_ && front) {
+            float lo = w;
+            float hi = last;
+            uv = at;
+            [unroll] for (uint k = 0u; k < 10u; k++) {
+                float mid = 0.5 * (lo + hi);
+                float2 m;
+                bool in_;
+                if (aim_behind(1.0 / mid, m, in_)) {
+                    lo = mid;
+                    uv = m;
+                } else {
+                    hi = mid;
+                }
+            }
+            return true;
+        }
+        front = inside && !behind_;
+        last = w;
+    }
+    float3 far_ = AIM_O + normalize(AIM_D) * 1e5;
+    return projected(far_, uv);
+}
+
+// Cover: how much of the picture's middle the interface covers, and where
+// the controller's ray meets the picture.
+float4 coverage(Corner c) : SV_Target {
+    float2 aim = float2(0.5, 0.5);
+    float met = 0.0;
+    if (AIM_ON) {
+        met = aim_uv(aim) ? 1.0 : 0.0;
+    }
     uint n = 0u;
     [loop] for (uint j = 0u; j < 12u; j++) {
         [loop] for (uint i = 0u; i < 20u; i++) {
@@ -187,7 +299,7 @@ float coverage(Corner c) : SV_Target {
             }
         }
     }
-    return float(n) / 240.0;
+    return float4(float(n) / 240.0, aim, met);
 }
 
 // Prep: the picture's distance at each of its pixels.
@@ -466,9 +578,9 @@ float4 view(Corner c) : SV_Target {
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct Params(
     // Read by the GPU, through a pointer to the whole.
-    #[allow(dead_code)] pub [[f32; 4]; 13],
+    #[allow(dead_code)] pub [[f32; 4]; 15],
 );
-const PARAMS: u32 = 52;
+const PARAMS: u32 = 60;
 const _: () = assert!(size_of::<Params>() == PARAMS as usize * 4);
 
 /// What the drawing of a picture takes, the same for both eyes.
@@ -498,6 +610,10 @@ pub(crate) struct Common {
     pub hud_apart: bool,
     /// The picture has the interface alone (set by [`View::draw`]).
     pub has_ui: bool,
+    /// The right controller's ray in the camera's space (its place, scaled
+    /// metres, and direction), while it steers the title's aim: the
+    /// crosshair is moved to where it meets the picture (with `hud_apart`).
+    pub crosshair: Option<([f32; 3], [f32; 3])>,
 }
 
 /// One eye: its rectangle in the swapchain image, the tangents of its
@@ -519,7 +635,7 @@ pub(crate) struct Eye {
 const W_MAX: f32 = 10.0;
 
 fn params(c: &Common, eye: Option<&Eye>) -> Params {
-    let mut g = [[0f32; 4]; 13];
+    let mut g = [[0f32; 4]; 15];
     let bits = |v: u32| f32::from_bits(v);
     g[0] = [
         bits(c.mode),
@@ -564,8 +680,16 @@ fn params(c: &Common, eye: Option<&Eye>) -> Params {
         0.0,
         0.0,
     ];
+    if let Some((o, d)) = c.crosshair {
+        g[13] = [o[0], o[1], o[2], 1.0];
+        g[14] = [d[0], d[1], d[2], 0.0];
+    }
     Params(g)
 }
+
+/// The cover's format: its coverage and where the controller's ray meets
+/// the picture.
+const COVER_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32G32B32A32_FLOAT;
 
 /// The panorama's size: about 11 pixels a degree across.
 const PANORAMA: (u32, u32) = (4096, 2048);
@@ -762,7 +886,7 @@ impl View {
             let panorama = pipeline(&pano_ps, PANORAMA_FORMAT)?;
             let view = pipeline(&view_ps, format)?;
             let hud = pipeline(&hud_ps, format)?;
-            let coverage = pipeline(&cover_ps, DXGI_FORMAT_R32_FLOAT)?;
+            let coverage = pipeline(&cover_ps, COVER_FORMAT)?;
             let views: ID3D12DescriptorHeap =
                 device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -786,8 +910,8 @@ impl View {
             let event = CreateEventW(None, false, false, None)?;
             let pano = committed(device, PANORAMA, PANORAMA_FORMAT)?;
             let covers = [
-                committed(device, (1, 1), DXGI_FORMAT_R32_FLOAT)?,
-                committed(device, (1, 1), DXGI_FORMAT_R32_FLOAT)?,
+                committed(device, (1, 1), COVER_FORMAT)?,
+                committed(device, (1, 1), COVER_FORMAT)?,
             ];
             Ok(View {
                 device: device.clone(),
@@ -906,7 +1030,7 @@ impl View {
             Some((ui, format)) => srv(ui, *format, 6),
             None => srv(bare, picture.format, 6),
         }
-        srv(&cover, DXGI_FORMAT_R32_FLOAT, 7);
+        srv(&cover, COVER_FORMAT, 7);
         let rtv = |texture: &ID3D12Resource, format: DXGI_FORMAT, at: u32| {
             let view = D3D12_RENDER_TARGET_VIEW_DESC {
                 Format: format,
@@ -931,7 +1055,7 @@ impl View {
         let z_target = rtv(&zmap, DXGI_FORMAT_R32_FLOAT, 1);
         let pano_target = rtv(&self.pano, PANORAMA_FORMAT, 2);
         let hud_target = hud.map(|(texture, size)| (rtv(texture, self.format, 3), size));
-        let cover_target = rtv(&cover, DXGI_FORMAT_R32_FLOAT, 4);
+        let cover_target = rtv(&cover, COVER_FORMAT, 4);
 
         // What the picture's passes read, once each.
         let mut sources = vec![picture.texture.clone()];
@@ -987,7 +1111,7 @@ impl View {
             list.ResourceBarrier(&to_read);
             let constants = params(common, None);
             list.SetGraphicsRoot32BitConstants(1, PARAMS, std::ptr::from_ref(&constants).cast(), 0);
-            if fresh && common.hud_apart {
+            if fresh && (common.hud_apart || common.crosshair.is_some()) {
                 list.ResourceBarrier(&[transition(
                     &cover,
                     D3D12_RESOURCE_STATE_COMMON,
@@ -1181,6 +1305,7 @@ mod tests {
             picture: [3840.0, 2160.0],
             hud_apart: false,
             has_ui: false,
+            crosshair: None,
         };
         let eye = Eye {
             rect: [0, 0, 10, 10],

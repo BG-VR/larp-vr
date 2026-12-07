@@ -55,6 +55,30 @@ pub struct Pad {
 /// The last reading and when it was taken; none while no controller is
 /// active (the session not focused, the controllers off).
 static LATEST: Mutex<Option<(Pad, Instant)>> = Mutex::new(None);
+/// The right controller's aim (its pointing pose) and the head, both in
+/// the room at the same headset frame, and when it was read; none while
+/// the controller isn't tracked.
+static AIM: Mutex<Option<(xr::Posef, xr::Posef, Instant)>> = Mutex::new(None);
+
+/// The left controller's aim and the head, as [`AIM`] is the right's.
+static AIM_LEFT: Mutex<Option<(xr::Posef, xr::Posef, Instant)>> = Mutex::new(None);
+
+/// The right controller's aim and the head with it (room poses), if read in
+/// the last 100 ms.
+pub(crate) fn aim() -> Option<(xr::Posef, xr::Posef)> {
+    held(&AIM)
+        .filter(|(_, _, at)| at.elapsed() < Duration::from_millis(100))
+        .map(|(aim, head, _)| (aim, head))
+}
+
+/// The left controller's aim and the head with it (room poses), if read in
+/// the last 100 ms.
+pub(crate) fn aim_left() -> Option<(xr::Posef, xr::Posef)> {
+    held(&AIM_LEFT)
+        .filter(|(_, _, at)| at.elapsed() < Duration::from_millis(100))
+        .map(|(aim, head, _)| (aim, head))
+}
+
 /// The title's motor levels for the pad (low frequency, left; high
 /// frequency, right).
 static RUMBLE: Mutex<(u16, u16)> = Mutex::new((0, 0));
@@ -222,6 +246,10 @@ pub(super) struct Controllers {
     sticks: [xr::Action<xr::Vector2f>; 2],
     haptic: xr::Action<xr::Haptic>,
     hands: [xr::Path; 2],
+    /// The right hand's aim pose, if its binding was taken, and its space.
+    aim: Option<(xr::Action<xr::Posef>, xr::Space)>,
+    /// The left hand's, likewise.
+    aim_left: Option<(xr::Action<xr::Posef>, xr::Space)>,
     /// The levels last set on each hand, and when.
     rumbled: ([f32; 2], Instant),
     /// The left hand's profile last said.
@@ -265,6 +293,15 @@ impl Controllers {
         let haptic = set
             .create_action::<xr::Haptic>("rumble", "Rumble", &hands)
             .map_err(error("no rumble action"))?;
+        let aim_action = set
+            .create_action::<xr::Posef>("aim", "Aim (right hand)", &[])
+            .map_err(error("no aim action"))?;
+        let aim_path = path("/user/hand/right/input/aim/pose")?;
+        let aim_left_action = set
+            .create_action::<xr::Posef>("aim_left", "Aim (left hand)", &[])
+            .map_err(error("no aim action"))?;
+        let aim_left_path = path("/user/hand/left/input/aim/pose")?;
+        let mut aim_bound = false;
         let mut profiles = vec![(TOUCH_PROFILE, false)];
         if frame {
             profiles.insert(0, (FRAME_PROFILE, true));
@@ -291,7 +328,7 @@ impl Controllers {
                     path(&format!("{hand}/output/haptic"))?,
                 ));
             }
-            let bindings: Vec<xr::Binding> = paths
+            let mut bindings: Vec<xr::Binding> = paths
                 .iter()
                 .map(|(kind, p)| match kind {
                     Kind::Button(a) => xr::Binding::new(*a, *p),
@@ -300,9 +337,25 @@ impl Controllers {
                     Kind::Haptic(a) => xr::Binding::new(*a, *p),
                 })
                 .collect();
-            match instance.suggest_interaction_profile_bindings(path(profile)?, &bindings) {
-                Ok(()) => suggested.push(profile),
-                Err(e) => tracing::warn!(profile, %e, "VR: controller bindings not taken"),
+            // The aim pose first; a profile that refuses it keeps the rest.
+            let without = bindings.len();
+            bindings.push(xr::Binding::new(&aim_action, aim_path));
+            bindings.push(xr::Binding::new(&aim_left_action, aim_left_path));
+            let profile_path = path(profile)?;
+            match instance.suggest_interaction_profile_bindings(profile_path, &bindings) {
+                Ok(()) => {
+                    suggested.push(profile);
+                    aim_bound = true;
+                }
+                Err(e) => {
+                    tracing::warn!(profile, %e, "VR: the controller's aim pose not taken, its buttons tried alone");
+                    match instance
+                        .suggest_interaction_profile_bindings(profile_path, &bindings[..without])
+                    {
+                        Ok(()) => suggested.push(profile),
+                        Err(e) => tracing::warn!(profile, %e, "VR: controller bindings not taken"),
+                    }
+                }
             }
         }
         if suggested.is_empty() {
@@ -311,6 +364,28 @@ impl Controllers {
         session
             .attach_action_sets(&[&set])
             .map_err(error("actions not attached"))?;
+        let aim = if aim_bound {
+            match aim_action.create_space(session, xr::Path::NULL, xr::Posef::IDENTITY) {
+                Ok(space) => Some((aim_action, space)),
+                Err(e) => {
+                    tracing::warn!(%e, "VR: no space for the controller's aim");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let aim_left = if aim_bound {
+            match aim_left_action.create_space(session, xr::Path::NULL, xr::Posef::IDENTITY) {
+                Ok(space) => Some((aim_left_action, space)),
+                Err(e) => {
+                    tracing::warn!(%e, "VR: no space for the left controller's aim");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         tracing::info!(profiles = ?suggested, "VR: controllers are the gamepad");
         Ok(Self {
             set,
@@ -319,6 +394,8 @@ impl Controllers {
             sticks,
             haptic,
             hands,
+            aim,
+            aim_left,
             rumbled: ([0.0; 2], Instant::now()),
             profile: xr::Path::NULL,
         })
@@ -375,6 +452,34 @@ impl Controllers {
         }
     }
 
+    /// Once a headset frame, after [`Self::sync`]: each controller's aim in
+    /// the room (`local`) at `time`, kept with the head then.
+    pub(super) fn locate_aim(
+        &self,
+        session: &xr::Session<xr::D3D12>,
+        local: &xr::Space,
+        time: xr::Time,
+        head: Option<xr::Posef>,
+    ) {
+        let locate = |aim: &Option<(xr::Action<xr::Posef>, xr::Space)>| {
+            aim.as_ref().and_then(|(action, space)| {
+                if !action.is_active(session, xr::Path::NULL).unwrap_or(false) {
+                    return None;
+                }
+                let at = space.locate(local, time).ok()?;
+                let valid = xr::SpaceLocationFlags::ORIENTATION_VALID
+                    | xr::SpaceLocationFlags::POSITION_VALID;
+                at.location_flags.contains(valid).then_some(at.pose)
+            })
+        };
+        *held(&AIM) = locate(&self.aim)
+            .zip(head)
+            .map(|(aim, head)| (aim, head, Instant::now()));
+        *held(&AIM_LEFT) = locate(&self.aim_left)
+            .zip(head)
+            .map(|(aim, head)| (aim, head, Instant::now()));
+    }
+
     /// Says which controllers the runtime gives, when that changes.
     fn tell_profile(&mut self, instance: &xr::Instance, session: &xr::Session<xr::D3D12>) {
         let Ok(profile) = session.current_interaction_profile(self.hands[0]) else {
@@ -426,6 +531,16 @@ enum Kind<'a> {
     Trigger(&'a xr::Action<f32>),
     Stick(&'a xr::Action<xr::Vector2f>),
     Haptic(&'a xr::Action<xr::Haptic>),
+}
+
+/// The game world's (Z up) direction of a room vector (Y up, -Z ahead),
+/// turned by `turn` (radians, counter-clockwise from above): the room's
+/// heading as `head::heading_pitch` counts it, plus `turn`, is the world's
+/// `atan2(y, x)`.
+pub(crate) fn room_to_world(v: [f32; 3], turn: f32) -> [f32; 3] {
+    let flat = v[0].hypot(v[2]);
+    let heading = (-v[0]).atan2(-v[2]) + turn;
+    [flat * heading.cos(), flat * heading.sin(), v[1]]
 }
 
 #[cfg(test)]

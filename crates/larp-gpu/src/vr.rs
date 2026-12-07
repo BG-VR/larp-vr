@@ -57,6 +57,7 @@
 //! Everything goes to the same queue, so the copies and the draws that
 //! read them are ordered by the queue; nothing waits on the other side.
 
+pub mod aim;
 pub mod fov;
 mod gpu;
 mod head;
@@ -253,6 +254,9 @@ struct Settings {
     /// `immersive`: the head turns the title's camera (`LARP_VR_HEAD_LOOK`,
     /// default on).
     head_look: bool,
+    /// `immersive`, experimental: the hands on the controllers, the gun in
+    /// the right, its shots along it (`LARP_VR_HANDS`, default off).
+    hands: bool,
     /// `immersive`: the head's place moves the eyes too, from where it was
     /// at the last recentre (`LARP_VR_6DOF`: the title's camera, the
     /// default; `picture`: rebuilt from the picture only; `0`), by at most
@@ -328,6 +332,7 @@ fn settings() -> &'static Settings {
             hud_height: number("LARP_VR_HUD_HEIGHT", -0.1, -2.0, 2.0),
             hud_follow: hud::parse_follow(std::env::var("LARP_VR_HUD_FOLLOW").ok().as_deref()),
             head_look: switch("LARP_VR_HEAD_LOOK", true),
+            hands: aim::parse(std::env::var("LARP_VR_HANDS").ok().as_deref()),
             six_dof,
             six_dof_limit: number(
                 "LARP_VR_6DOF_LIMIT",
@@ -374,6 +379,7 @@ fn settings() -> &'static Settings {
                 hud_follow = ?settings.hud_follow,
 
                 head_look = settings.head_look,
+                hands = settings.hands,
                 six_dof = ?settings.six_dof,
                 six_dof_limit = settings.six_dof_limit,
                 eye_scale = settings.eye_scale,
@@ -1522,6 +1528,9 @@ fn run(
         if let Some(at) = head_now {
             head::seen(head::Head { pose: at.pose });
         }
+        if let Some(c) = controllers.as_ref() {
+            c.locate_aim(&session, &local, time, head_now.map(|at| at.pose));
+        }
         match f11_pressed() {
             Some(F11::Test) => next_test(),
             Some(F11::Mode) => {
@@ -1803,6 +1812,25 @@ fn run(
                             picture: [shown.width as f32, shown.height as f32],
                             hud_apart: panel_on && shown.bare.is_some(),
                             has_ui: false,
+                            // The crosshair to where the right controller
+                            // points, while it steers the title's aim (with
+                            // the interface apart: the crosshair is then
+                            // the scene's, at its place in the picture).
+                            crosshair: (panel_on && shown.bare.is_some() && aim::steering())
+                                .then(pad::aim)
+                                .flatten()
+                                .map(|(aim, _)| {
+                                    let (origin, along) = in_camera(
+                                        aim,
+                                        source,
+                                        at.pose.position,
+                                        reference,
+                                        settings.six_dof_limit,
+                                        frame.applied,
+                                        settings.depth,
+                                    );
+                                    ([origin[0] + nudge[0], origin[1] + nudge[1], origin[2] + nudge[2]], along)
+                                }),
                         };
                         let hud_target = match (hud_image, hud_chain.as_ref()) {
                             (Some((at, i)), Some(c)) if at == n => Some((&c.images[i], c.size)),
@@ -2202,6 +2230,34 @@ impl Pace {
         self.work += took;
         self.work_max = self.work_max.max(took);
     }
+}
+
+/// A room pose (a controller's aim) in the picture camera's space, as
+/// [`immersive_eyes`] puts the eyes: its place (scaled metres) and the
+/// direction it points.
+fn in_camera(
+    pose: xr::Posef,
+    source: xr::Quaternionf,
+    center: xr::Vector3f,
+    reference: Option<xr::Vector3f>,
+    limit: f32,
+    applied: [f32; 3],
+    scale: f32,
+) -> ([f32; 3], [f32; 3]) {
+    let back = head::conj(source);
+    let v = reference.map_or([0.0; 3], |r| {
+        sixdof::clamp([center.x - r.x, center.y - r.y, center.z - r.z], limit)
+    });
+    let p = pose.position;
+    let offset = [
+        p.x - center.x + v[0] - applied[0],
+        p.y - center.y + v[1] - applied[1],
+        p.z - center.z + v[2] - applied[2],
+    ];
+    (
+        head::rotate(back, offset).map(|c| c * scale),
+        head::rotate(back, head::forward(pose.orientation)),
+    )
 }
 
 fn immersive_eyes(
