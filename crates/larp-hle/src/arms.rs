@@ -122,7 +122,7 @@ pub struct Saved(Vec<(usize, [u8; 48])>);
 /// Before a palette is built for `skeleton` into `out`: the player's arms
 /// posed, if they are to be; what to put back.
 pub fn before(skeleton: usize, out: usize) -> Option<Saved> {
-    if !crate::firstperson::on() {
+    if !crate::firstperson::on_player() {
         return None;
     }
     let now = now_ms();

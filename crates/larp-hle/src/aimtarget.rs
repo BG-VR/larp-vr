@@ -104,9 +104,9 @@ pub(crate) fn hold() -> Option<Hold> {
 }
 
 /// The title's aim from `start` to `end` along the right controller instead,
-/// in first person only.
+/// in first person with the camera on the player only.
 fn ray(start: [f32; 3], end: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
-    if !crate::firstperson::on() {
+    if !crate::firstperson::on_player() {
         return None;
     }
     larp_gpu::vr::aim::ray(start, end)
@@ -124,7 +124,7 @@ pub(crate) fn unpack(p: [f32; 4]) -> [f32; 3] {
 /// far from it); without a posed hand, turned from the camera onto the right
 /// controller and put at it.
 pub fn gun_placed(entity: usize, out: *mut [[f32; 4]; 4]) {
-    if out.is_null() || !crate::firstperson::on() {
+    if out.is_null() || !crate::firstperson::on_player() {
         return;
     }
     let Some(hold) = hold() else {
