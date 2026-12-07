@@ -61,6 +61,7 @@ pub mod fov;
 mod gpu;
 mod head;
 mod hud;
+mod motion;
 pub mod pad;
 pub mod sixdof;
 mod view;
@@ -271,6 +272,12 @@ struct Settings {
     /// headset's (`LARP_VR_FOV`: `auto`, the default; `game`; or degrees,
     /// 40 to 140).
     fov: fov::Wanted,
+    /// `immersive`: between the title's frames, the eyes drawn from where
+    /// its camera will be by then (`LARP_VR_PREDICT`: its place and heading,
+    /// the default; `move`: its place only; `0`), at most this far ahead,
+    /// in seconds (`LARP_VR_PREDICT_MAX`, 0 to 0.25, default 0.1).
+    predict: motion::Predict,
+    predict_max: f32,
 }
 
 fn settings() -> &'static Settings {
@@ -339,6 +346,8 @@ fn settings() -> &'static Settings {
             fill: switch("LARP_VR_FILL", true),
             fill_dim: number("LARP_VR_FILL_DIM", 0.6, 0.0, 1.0),
             fov: fov::parse(std::env::var("LARP_VR_FOV").ok().as_deref()),
+            predict: motion::parse(std::env::var("LARP_VR_PREDICT").ok().as_deref()),
+            predict_max: number("LARP_VR_PREDICT_MAX", 0.1, 0.0, 0.25),
         };
         if enabled() {
             tracing::info!(
@@ -367,6 +376,8 @@ fn settings() -> &'static Settings {
                 fill = settings.fill,
                 fill_dim = settings.fill_dim,
                 fov = ?settings.fov,
+                predict = ?settings.predict,
+                predict_max = settings.predict_max,
                 "VR: settings"
             );
         }
@@ -577,6 +588,9 @@ pub(crate) struct Frame {
     /// when the title draws them in turn.
     applied: [f32; 3],
     eye: Option<usize>,
+    /// The title's camera as it moved it, for the motion between frames
+    /// (`motion`), if read.
+    motion: Option<motion::Sample>,
 }
 
 /// A copy of a frame's depth, of the title's depth texture's size, in a
@@ -734,18 +748,49 @@ pub(crate) fn dispatched(
     let (applied, eye) = camera.map_or(([0.0; 3], None), |c| {
         sixdof::applied([c.matrix[3][0], c.matrix[3][1], c.matrix[3][2]])
     });
+    // The head this frame's camera was turned to, found by its camera's
+    // place (`sixdof::turned_to`); else the head at the title's last ask.
+    let frame_head = camera
+        .and_then(|c| {
+            sixdof::turned_to(
+                [c.matrix[3][0], c.matrix[3][1], c.matrix[3][2]],
+                axes(&c.matrix).and_then(|a| motion::heading(&a)),
+            )
+        })
+        .flatten()
+        .or_else(head::given)
+        .or_else(head::latest);
+    let head_live = head::live();
+    let frame_axes = camera.and_then(|c| axes(&c.matrix));
+    let motion = camera.zip(frame_axes).and_then(|(c, axes)| {
+        let heading = frame_head.map_or(0.0, |h| head::heading_pitch(h.pose.orientation).0);
+        let turned_by_head =
+            (settings().head_look && head_live && frame_head.is_some()).then_some(heading);
+        let sample = motion::sample(
+            std::time::Instant::now(),
+            &c.matrix,
+            &axes,
+            applied,
+            heading,
+            turned_by_head,
+            settings().depth,
+        )?;
+        motion::push(sample, d.reset);
+        Some(sample)
+    });
     let frame = Frame {
         render: d.render,
         near,
         far: if far.is_finite() { far } else { 1e9 },
         inverted: d.depth_inverted,
         fov,
-        head: head::given().or_else(head::latest),
-        head_live: head::live(),
+        head: frame_head,
+        head_live,
         title_pitch: camera.and(head::title_pitch()),
-        axes: camera.and_then(|c| axes(&c.matrix)),
+        axes: frame_axes,
         applied,
         eye,
+        motion,
     };
     let key = title_list as usize;
     let mut pending = held(&PENDING);
@@ -1371,6 +1416,8 @@ fn run(
     let mut hud_ready = false;
     let mut panel = hud::Panel::default();
     let mut last_time: Option<xr::Time> = None;
+    let mut pace = Pace::default();
+    let mut loop_began: Option<std::time::Instant> = None;
     let eye_size = instance
         .enumerate_view_configuration_views(system, xr::ViewConfigurationType::PRIMARY_STEREO)
         .ok()
@@ -1432,7 +1479,11 @@ fn run(
             std::thread::sleep(Duration::from_millis(50));
             continue;
         }
+        if let Some(b) = loop_began.take() {
+            pace.worked(b.elapsed());
+        }
         let state = waiter.wait().map_err(xr_error("frame wait"))?;
+        loop_began = Some(std::time::Instant::now());
         stream.begin().map_err(xr_error("frame begin"))?;
         if let Some(c) = controllers.as_mut() {
             c.sync(&instance, &session);
@@ -1442,6 +1493,11 @@ fn run(
         let time = state.predicted_display_time;
         let dt = last_time.map_or(0.0, |t| (time.as_nanos() - t.as_nanos()) as f32 * 1e-9);
         last_time = Some(time);
+        pace.frame(
+            dt,
+            state.predicted_display_period.as_nanos() as f32 * 1e-9,
+            IMMERSIVE.load(Ordering::Relaxed),
+        );
         if !state.should_render {
             stream
                 .end(time, xr::EnvironmentBlendMode::OPAQUE, &[])
@@ -1641,6 +1697,11 @@ fn run(
                         .wait_image(xr::Duration::INFINITE)
                         .map_err(xr_error("image wait"))?;
                     let mut result = Ok(());
+                    // The title's camera motion between its frames, for the
+                    // eyes drawn from a picture's camera moved on by it.
+                    let now = std::time::Instant::now();
+                    let rates = motion::rates();
+                    let mut newest_ahead = None;
                     for (n, (shown, which, slot)) in draws.iter().enumerate() {
                         if which.is_empty() {
                             continue;
@@ -1663,6 +1724,27 @@ fn run(
                             }
                             None => at.pose.orientation,
                         };
+                        let predicted = frame.motion.zip(rates).zip(frame.axes).and_then(
+                            |((sample, rates), axes)| {
+                                let (moved, turn) = motion::ahead(
+                                    &sample,
+                                    &rates,
+                                    now,
+                                    settings.predict_max,
+                                    settings.predict,
+                                )?;
+                                if shown.serial == picture.serial {
+                                    newest_ahead = Some(
+                                        now.saturating_duration_since(sample.at)
+                                            .as_secs_f32()
+                                            .min(settings.predict_max)
+                                            * 1e3,
+                                    );
+                                }
+                                Some(motion::applied_to(source, &axes, moved, turn))
+                            },
+                        );
+                        let (source, nudge) = predicted.unwrap_or((source, [0.0; 3]));
                         let eyes: Vec<view::Eye> = which
                             .iter()
                             .filter_map(|&(e, overlay)| {
@@ -1679,6 +1761,9 @@ fn run(
                                 .pop()?;
                                 made.rect[0] = e as u32 * eye.0;
                                 made.overlay = overlay;
+                                for (o, n) in made.origin.iter_mut().zip(nudge) {
+                                    *o += n;
+                                }
                                 Some(made)
                             })
                             .collect();
@@ -1724,6 +1809,9 @@ fn run(
                         if result.is_err() {
                             break;
                         }
+                    }
+                    if settings.predict != motion::Predict::Off {
+                        motion::note(rates.as_ref(), newest_ahead);
                     }
                     chain
                         .swapchain
@@ -1785,12 +1873,19 @@ fn run(
                                 ),
                                 hud::Follow::Lazy => (
                                     &local,
-                                    panel.place(at.pose, dt, settings.hud_distance, settings.hud_height),
+                                    panel.place(
+                                        at.pose,
+                                        dt,
+                                        settings.hud_distance,
+                                        settings.hud_height,
+                                    ),
                                 ),
                             };
                             Some(
                                 xr::CompositionLayerQuad::new()
-                                    .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+                                    .layer_flags(
+                                        xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA,
+                                    )
                                     .space(space)
                                     .eye_visibility(xr::EyeVisibility::BOTH)
                                     .sub_image(
@@ -1808,7 +1903,8 @@ fn run(
                                     .pose(pose)
                                     .size(xr::Extent2Df {
                                         width: settings.hud_width,
-                                        height: settings.hud_width * c.size.1 as f32 / c.size.0.max(1) as f32,
+                                        height: settings.hud_width * c.size.1 as f32
+                                            / c.size.0.max(1) as f32,
                                     }),
                             )
                         }
@@ -2048,6 +2144,56 @@ fn decode_mode(format: DXGI_FORMAT) -> u32 {
 /// a `reference` (6DoF), the head's from where it was then, at most
 /// `limit` metres; all times `scale` (`LARP_VR_DEPTH`).
 #[allow(clippy::too_many_arguments)]
+/// The headset loop's pace, for a log line every 10 s: headset frames,
+/// those the runtime had to show again (our frame came late), the loop's
+/// own work a frame (drawing, without the wait), in `immersive` or not.
+#[derive(Default)]
+struct Pace {
+    since: Option<std::time::Instant>,
+    frames: u32,
+    late: u32,
+    period: f32,
+    work: Duration,
+    work_max: Duration,
+    immersive: bool,
+}
+
+impl Pace {
+    fn frame(&mut self, dt: f32, period: f32, immersive: bool) {
+        let since = *self.since.get_or_insert_with(std::time::Instant::now);
+        self.frames += 1;
+        self.period = period;
+        self.immersive |= immersive;
+        if period > 0.0 && dt > period * 1.5 {
+            self.late += ((dt / period).round() as u32).saturating_sub(1);
+        }
+        if since.elapsed() >= Duration::from_secs(10) {
+            tracing::info!(
+                frames = self.frames,
+                shown_again = self.late,
+                headset_hz = if self.period > 0.0 {
+                    (1.0 / self.period).round()
+                } else {
+                    0.0
+                },
+                work_ms = self.work.as_secs_f32() * 1e3 / self.frames.max(1) as f32,
+                work_max_ms = self.work_max.as_secs_f32() * 1e3,
+                immersive = self.immersive,
+                "VR: headset frames (last 10 s)"
+            );
+            *self = Pace {
+                since: Some(std::time::Instant::now()),
+                ..Pace::default()
+            };
+        }
+    }
+
+    fn worked(&mut self, took: Duration) {
+        self.work += took;
+        self.work_max = self.work_max.max(took);
+    }
+}
+
 fn immersive_eyes(
     views: &[xr::View],
     source: xr::Quaternionf,
@@ -2168,7 +2314,6 @@ fn next_test() {
     tracing::info!(test = TESTS[n as usize], "VR: test (Shift+F11)");
     println!("vr             test {n}: {} (Shift+F11)", TESTS[n as usize]);
 }
-
 
 /// `size` scaled down, keeping its shape, to fit `max` (a runtime's
 /// limits); the width kept even, for two eyes side by side.

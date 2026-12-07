@@ -50,8 +50,19 @@ struct Given {
     by: [f32; 3],
     /// The eye it was for (alternate eyes).
     eye: Option<usize>,
+    /// The title's asks for the look by when this camera was applied
+    /// (`head::asks_made`), on the same thread: which head it was turned to.
+    ask: u64,
 }
 static GIVEN: Mutex<VecDeque<Given>> = Mutex::new(VecDeque::new());
+
+fn remember(given: Given) {
+    let mut kept = held(&GIVEN);
+    if kept.len() >= 16 {
+        kept.pop_front();
+    }
+    kept.push_back(given);
+}
 
 /// How frames' cameras were told apart since the last log line: found
 /// by the world position, by the position within the sector, not found;
@@ -66,6 +77,17 @@ struct Told {
     eyes: u32,
     count: u32,
     since: Option<Instant>,
+    /// Frames whose head was found by their camera, of those how many had
+    /// another at their dispatch, and frames not found.
+    tagged: u32,
+    tag_ahead: u32,
+    untagged: u32,
+    /// The look's lag votes and the count chosen ([`Lag`]).
+    votes: [f32; 3],
+    behind: usize,
+    turned: u32,
+    head_sum: f32,
+    misfit_sum: f32,
 }
 static TOLD: Mutex<Told> = Mutex::new(Told {
     world: 0,
@@ -75,6 +97,14 @@ static TOLD: Mutex<Told> = Mutex::new(Told {
     eyes: 0,
     count: 0,
     since: None,
+    tagged: 0,
+    tag_ahead: 0,
+    untagged: 0,
+    votes: [0.0; 3],
+    behind: 0,
+    turned: 0,
+    head_sum: 0.0,
+    misfit_sum: 0.0,
 });
 
 /// Each eye's place from the head's centre, in the room, as the headset
@@ -114,7 +144,6 @@ fn placing() -> bool {
         && super::settings().six_dof == SixDof::Camera
         && !super::testing(super::Test::Camera)
         && IMMERSIVE.load(Ordering::Relaxed)
-
         && SHOWING.load(Ordering::Relaxed)
 }
 
@@ -156,7 +185,12 @@ pub(super) fn clamp(v: [f32; 3], limit: f32) -> [f32; 3] {
 /// The room offset `by` (x right, y up, z back of a head facing `heading`)
 /// in the title's world, for a camera whose right is `right` (Z up),
 /// scaled by `scale`.
-fn to_world(by: [f32; 3], heading: f32, right: [f32; 3], scale: f32) -> Option<[f32; 3]> {
+pub(super) fn to_world(
+    by: [f32; 3],
+    heading: f32,
+    right: [f32; 3],
+    scale: f32,
+) -> Option<[f32; 3]> {
     let a = head::rotate(head::conj(head::from_heading_pitch(heading, 0.0)), by);
     let n = (right[0] * right[0] + right[1] * right[1]).sqrt();
     if n.is_nan() || n <= 1e-3 {
@@ -176,7 +210,25 @@ fn to_world(by: [f32; 3], heading: f32, right: [f32; 3], scale: f32) -> Option<[
 /// instead of `position` (within its sector, which is at `sector` in the
 /// world's x and y), if larp moves it now.
 pub fn camera_position(right: [f32; 3], position: [f32; 3], sector: [f32; 2]) -> Option<[f32; 3]> {
-    if !moving() || !position.iter().all(|c| c.is_finite()) {
+    if !position.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let ask = head::asks_made();
+    if !moving() {
+        // Not moved: kept only for the head its frame was turned to.
+        if super::active() && super::IMMERSIVE.load(Ordering::Relaxed) {
+            remember(Given {
+                moved: position,
+                world: [
+                    position[0] + sector[0],
+                    position[1] + sector[1],
+                    position[2],
+                ],
+                by: [0.0; 3],
+                eye: None,
+                ask,
+            });
+        }
         return None;
     }
     let at = head::latest()?;
@@ -199,17 +251,154 @@ pub fn camera_position(right: [f32; 3], position: [f32; 3], sector: [f32; 2]) ->
     let (heading, _) = head::heading_pitch(at.pose.orientation);
     let w = to_world(by, heading, right, settings.depth)?;
     let moved = [position[0] + w[0], position[1] + w[1], position[2] + w[2]];
-    let mut given = held(&GIVEN);
-    if given.len() >= 16 {
-        given.pop_front();
-    }
-    given.push_back(Given {
+    remember(Given {
         moved,
         world: [moved[0] + sector[0], moved[1] + sector[1], moved[2]],
         by,
         eye,
+        ask,
     });
     Some(moved)
+}
+
+/// The head the frame whose camera is at `position` (in the world) was
+/// turned to, found by its camera: `Some` once that camera is found (inner
+/// `None`: no head kept for it). The head when the title last asked for its
+/// look is no good at the frame's upscaler dispatch: the title's thread is
+/// often a frame ahead of the one recording the dispatch. `heading` (the
+/// camera's, radians, counter-clockwise from above) tells how many asks
+/// behind the camera's heading is ([`Lag`]).
+pub(super) fn turned_to(position: [f32; 3], heading: Option<f32>) -> Option<Option<head::Head>> {
+    let ask = found_ask(position);
+    let mut told = held(&TOLD);
+    let Some(ask) = ask else {
+        told.untagged += 1;
+        return None;
+    };
+    let mut lag = held(&LAG);
+    let behind = match heading {
+        Some(h) => lag.choose(
+            h,
+            [0, 1, 2].map(|l| {
+                ask.checked_sub(l)
+                    .and_then(head::ask)
+                    .map(|(_, handed)| handed)
+            }),
+        ),
+        None => lag.chosen(),
+    };
+    told.tagged += 1;
+    told.votes = lag.votes;
+    told.behind = behind;
+    told.turned = lag.turned;
+    told.head_sum = lag.head_sum;
+    told.misfit_sum = lag.misfit_sum;
+    let tag = ask
+        .checked_sub(behind as u64)
+        .and_then(head::ask)
+        .and_then(|(h, _)| h);
+    let heading_of = |h: Option<head::Head>| h.map(|h| head::heading_pitch(h.pose.orientation).0);
+    if let (Some(a), Some(b)) = (heading_of(tag), heading_of(head::given()))
+        && wrap(a - b).abs() > 0.002
+    {
+        told.tag_ahead += 1;
+    }
+    Some(tag)
+}
+
+/// The ask count kept with the camera given at `position` (in the world or
+/// within its sector), if one is there.
+fn found_ask(position: [f32; 3]) -> Option<u64> {
+    let given = held(&GIVEN);
+    let apart = |p: &[f32; 3]| {
+        (0..3)
+            .map(|i| (p[i] - position[i]).abs())
+            .fold(0.0f32, f32::max)
+    };
+    given
+        .iter()
+        .rev()
+        .map(|g| (apart(&g.world).min(apart(&g.moved)), g))
+        .filter(|(d, _)| *d < 0.01)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, g)| g.ask)
+}
+
+/// How many of the title's asks for the look its camera's heading is
+/// behind, as its frames show: 0, 1 or 2. With the right count, the camera's
+/// heading less the heading handed by that ask changes only by what the
+/// title turned itself (the stick); with a wrong one it also jumps with the
+/// head. Each frame the head turned in votes for the count that fits best;
+/// older votes fade.
+struct Lag {
+    /// The last frame's camera heading and the heading handed by each
+    /// count's ask.
+    last: Option<(f32, [Option<f64>; 3])>,
+    votes: [f32; 3],
+    /// For the log: frames the head turned in, the head's turn and how far
+    /// the camera's heading strayed from it with the count chosen (radians,
+    /// summed).
+    turned: u32,
+    head_sum: f32,
+    misfit_sum: f32,
+}
+static LAG: Mutex<Lag> = Mutex::new(Lag {
+    last: None,
+    votes: [0.0; 3],
+    turned: 0,
+    head_sum: 0.0,
+    misfit_sum: 0.0,
+});
+
+impl Lag {
+    fn choose(&mut self, heading: f32, handed: [Option<f64>; 3]) -> usize {
+        if let Some((was, before)) = self.last
+            && let (Some(a), Some(b)) = (handed[0], before[0])
+            && (a - b).abs() > 0.004
+        {
+            let misfit = |l: usize| match (handed[l], before[l]) {
+                (Some(a), Some(b)) => Some(wrap(heading - was - (a - b) as f32).abs()),
+                _ => None,
+            };
+            if let Some(m) = misfit(self.chosen()) {
+                self.turned += 1;
+                self.head_sum += (a - b).abs() as f32;
+                self.misfit_sum += m;
+            }
+            let mut fits: Vec<(usize, f32)> =
+                (0..3).filter_map(|l| misfit(l).map(|m| (l, m))).collect();
+            fits.sort_by(|a, b| a.1.total_cmp(&b.1));
+            // Only a clear winner: while the head turns steadily, every
+            // count fits alike.
+            if let [(best, m), (_, next), ..] = fits[..]
+                && next - m > 0.003
+            {
+                for v in &mut self.votes {
+                    *v *= 0.97;
+                }
+                self.votes[best] += 1.0;
+            }
+        }
+        self.last = Some((heading, handed));
+        self.chosen()
+    }
+
+    /// The count with the most votes; 0 until one has more.
+    fn chosen(&self) -> usize {
+        let mut best = 0;
+        for l in 1..3 {
+            if self.votes[l] > self.votes[best] {
+                best = l;
+            }
+        }
+        best
+    }
+}
+
+/// `a` in -pi..pi.
+fn wrap(a: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    (a + PI).rem_euclid(TAU) - PI
 }
 
 /// What the frame whose camera is at `position` (in the world) was drawn
@@ -285,6 +474,13 @@ pub(super) fn applied(position: [f32; 3]) -> ([f32; 3], Option<usize>) {
             not_found = told.lost,
             nearest = told.nearest,
             eyes,
+            heads_by_camera = told.tagged,
+            heads_moved_on_by_dispatch = told.tag_ahead,
+            heads_not_found = told.untagged,
+            look_behind = told.behind,
+            look_votes = ?told.votes.map(|v| v.round() as u32),
+            head_turn_deg_per_frame = told.head_sum.to_degrees() / told.turned.max(1) as f32,
+            camera_off_deg_per_frame = told.misfit_sum.to_degrees() / told.turned.max(1) as f32,
             "VR: frames' cameras told apart (last 10 s)"
         );
         *told = Told {
@@ -341,6 +537,7 @@ mod tests {
                     world: [x + 3200.0, 5.0 - 64.0, 2.0],
                     by: [0.0; 3],
                     eye: Some(eye),
+                    ask: 100 + eye as u64,
                 });
             }
         }
@@ -349,6 +546,10 @@ mod tests {
         assert_eq!(applied([10.064, 5.0, 2.0]).1, Some(1));
         // Nowhere near: no eye, rather than a guess.
         assert_eq!(applied([3211.0, -59.0, 2.0]).1, None);
+        // Each frame's ask, found by its camera.
+        assert_eq!(found_ask([3210.064, -59.0, 2.0]), Some(101));
+        assert_eq!(found_ask([10.0, 5.0, 2.0]), Some(100));
+        assert_eq!(found_ask([3211.0, -59.0, 2.0]), None);
         held(&GIVEN).clear();
     }
 
@@ -356,5 +557,42 @@ mod tests {
     fn longer_than_the_limit_is_held_to_it() {
         let v = clamp([3.0, 4.0, 0.0], 1.0);
         assert!((v[0] - 0.6).abs() < 1e-6 && (v[1] - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_looks_lag_is_found_from_the_frames() {
+        // The head turns 0.05 a frame; the camera shows it one ask late,
+        // while the stick turns it 0.01 a frame too.
+        let mut lag = Lag {
+            last: None,
+            votes: [0.0; 3],
+            turned: 0,
+            head_sum: 0.0,
+            misfit_sum: 0.0,
+        };
+        // Turning unevenly, as a head does.
+        let handed = |n: i32| f64::from(n) * 0.05 + 0.03 * f64::from(n % 3);
+        let mut chosen = 0;
+        for n in 3..20 {
+            let camera = (handed(n - 1) + f64::from(n) * 0.01) as f32;
+            chosen = lag.choose(camera, [handed(n), handed(n - 1), handed(n - 2)].map(Some));
+        }
+        assert_eq!(chosen, 1);
+        // The head still: no votes, the count kept.
+        lag.choose(0.2, [Some(1.0); 3]);
+        let before = lag.votes;
+        for n in 21..25 {
+            lag.choose(n as f32 * 0.01, [Some(1.0); 3]);
+        }
+        assert_eq!(lag.votes, before);
+        assert_eq!(lag.chosen(), 1);
+        // A camera on time: in a while it is 0.
+        for n in 25..80 {
+            chosen = lag.choose(
+                handed(n) as f32,
+                [handed(n), handed(n - 1), handed(n - 2)].map(Some),
+            );
+        }
+        assert_eq!(chosen, 0);
     }
 }

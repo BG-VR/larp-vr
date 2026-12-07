@@ -1092,7 +1092,6 @@ impl View {
                 list.DrawInstanced(3, 1, 0, 0);
             }
             let mut to_rest: Vec<_> = sources
-
                 .iter()
                 .map(|t| {
                     transition(
