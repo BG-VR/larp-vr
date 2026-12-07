@@ -81,6 +81,12 @@ use windows::core::Interface;
 
 use crate::object::This;
 
+/// Where `immersive`'s camera-motion prediction asks whether the player is
+/// in a vehicle (it is off there).
+pub fn predict_riding_from(riding: fn() -> bool) {
+    motion::riding_from(riding);
+}
+
 /// Whether VR output was asked for (`LARP_VR=1`).
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -762,22 +768,26 @@ pub(crate) fn dispatched(
         .or_else(head::latest);
     let head_live = head::live();
     let frame_axes = camera.and_then(|c| axes(&c.matrix));
-    let motion = camera.zip(frame_axes).and_then(|(c, axes)| {
-        let heading = frame_head.map_or(0.0, |h| head::heading_pitch(h.pose.orientation).0);
-        let turned_by_head =
-            (settings().head_look && head_live && frame_head.is_some()).then_some(heading);
-        let sample = motion::sample(
-            std::time::Instant::now(),
-            &c.matrix,
-            &axes,
-            applied,
-            heading,
-            turned_by_head,
-            settings().depth,
-        )?;
-        motion::push(sample, d.reset);
-        Some(sample)
-    });
+    let riding = settings().predict != motion::Predict::Off && motion::riding();
+    let motion = camera
+        .zip(frame_axes)
+        .filter(|_| !riding)
+        .and_then(|(c, axes)| {
+            let heading = frame_head.map_or(0.0, |h| head::heading_pitch(h.pose.orientation).0);
+            let turned_by_head =
+                (settings().head_look && head_live && frame_head.is_some()).then_some(heading);
+            let sample = motion::sample(
+                std::time::Instant::now(),
+                &c.matrix,
+                &axes,
+                applied,
+                heading,
+                turned_by_head,
+                settings().depth,
+            )?;
+            motion::push(sample, d.reset);
+            Some(sample)
+        });
     let frame = Frame {
         render: d.render,
         near,

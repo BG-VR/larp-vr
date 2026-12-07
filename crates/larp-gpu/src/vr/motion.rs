@@ -16,7 +16,8 @@
 //! stops it until the frames are steady again.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use openxr as xr;
@@ -79,6 +80,38 @@ const CUT_TURN: f32 = 1.2;
 const TURN_FLOOR: f32 = 0.05;
 
 static SAMPLES: Mutex<VecDeque<Sample>> = Mutex::new(VecDeque::new());
+
+/// Whether the player is in a vehicle (`larp-hle`'s seat), if it can tell.
+static RIDING: OnceLock<fn() -> bool> = OnceLock::new();
+static WAS_RIDING: AtomicBool = AtomicBool::new(false);
+
+/// Where to ask whether the player is in a vehicle.
+pub(crate) fn riding_from(riding: fn() -> bool) {
+    let _ = RIDING.set(riding);
+}
+
+/// Whether the camera's motion is to be left alone: in a vehicle. Your own
+/// vehicle moves with the camera, so drawn from a camera moved on it slides
+/// back and snaps forward at every frame of the title (over a metre at
+/// driving speed). Clears the motion kept when it is.
+pub(crate) fn riding() -> bool {
+    let riding = RIDING.get().is_some_and(|f| f());
+    if WAS_RIDING.swap(riding, Ordering::Relaxed) != riding {
+        tracing::info!(
+            in_vehicle = riding,
+            "VR: the title's camera motion prediction is {} (LARP_VR_PREDICT)",
+            if riding {
+                "off in a vehicle"
+            } else {
+                "on again"
+            }
+        );
+    }
+    if riding {
+        held().clear();
+    }
+    riding
+}
 
 fn held() -> std::sync::MutexGuard<'static, VecDeque<Sample>> {
     SAMPLES.lock().unwrap_or_else(|e| e.into_inner())
