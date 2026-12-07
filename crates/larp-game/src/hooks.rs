@@ -1301,6 +1301,12 @@ pub struct Hooks {
     /// y as two `i16`; the viewport's camera (title+0x875BC0) is at x + sx
     /// times the first, y + sy times the second.
     pub camera_sector_scale: Option<usize>,
+    /// Offset in the image of the game camera's frame for the frame being
+    /// made (rows right, forward, up and position, as `camera_apply`'s), in
+    /// `.data`: `camera_apply`'s caller's caller (title+0xA81940) copies it
+    /// for the viewport, and the hair is drawn from it apart from the
+    /// viewport's camera (`larp_hle::vr::sixdof` moves it too).
+    pub camera_frame: Option<usize>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2037,6 +2043,7 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     // 32 m and 32 m.
     camera_sector_scale: Some(0x615_9C90),
+    camera_frame: Some(0xA02_CF40),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },

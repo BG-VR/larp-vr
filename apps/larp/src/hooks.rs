@@ -1917,8 +1917,11 @@ struct CameraFrame([u8; 0xB0]);
 /// forward, up and position at `+0x00..+0x40`, field of view, near and far
 /// at `+0x50`): for the game camera, in VR `immersive` with
 /// `LARP_VR_6DOF=1`, the same with the position moved by the head
-/// (`larp_hle::vr::sixdof`), in a copy: the title's own frame is not
-/// changed, so nothing of its camera logic sees it.
+/// (`larp_hle::vr::sixdof`), in a copy. The game camera's global frame the
+/// copy is made from (`camera_frame`) is moved the same, for what draws
+/// from it apart from the viewport (the hair); the title's own position is
+/// remembered, so a frame still holding larp's is not moved twice, and put
+/// back when the head no longer moves it.
 extern "system" fn camera_applied(owner: usize, frame: *const u8) -> usize {
     // SAFETY: what the detour stored before this could be reached.
     let original: extern "system" fn(usize, *const u8) -> usize =
@@ -1928,10 +1931,20 @@ extern "system" fn camera_applied(owner: usize, frame: *const u8) -> usize {
     let mut given = frame;
     if owner == GAME_OWNER.load(Ordering::Relaxed) && !frame.is_null() {
         // SAFETY: the title's frame, read where `camera_apply` reads it.
-        let (right, position) = unsafe {
+        let (right, mut position) = unsafe {
             let f = frame as *const [f32; 4];
             (f.read_unaligned(), f.add(3).read_unaligned())
         };
+        // The frame is the game camera's global one, copied: where larp
+        // moved that one and the title has not made it again since, the
+        // title's own position is the one it had.
+        let global = CAMERA_GLOBAL.load(Ordering::Relaxed);
+        let mut last = GLOBAL_MOVED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((moved, own)) = *last
+            && (0..3).all(|i| position[i].to_bits() == moved[i].to_bits())
+        {
+            position[..3].copy_from_slice(&own);
+        }
         // The sector the position is within (its fourth float's bits, two
         // `i16`), as the viewport's camera adds it.
         let bits = position[3].to_bits();
@@ -1948,12 +1961,40 @@ extern "system" fn camera_applied(owner: usize, frame: *const u8) -> usize {
                 copy.0[0x30 + i * 4..0x34 + i * 4].copy_from_slice(&v.to_le_bytes());
             }
             given = copy.0.as_ptr();
+            // The global too, so what else reads the game camera's place
+            // this frame (the hair) has the moved one.
+            if global != 0 {
+                // SAFETY: the game camera's global frame in the title's
+                // `.data`, its position row.
+                unsafe { ((global + 0x30) as *mut [f32; 3]).write_unaligned(moved) };
+                *last = Some((moved, [position[0], position[1], position[2]]));
+            }
+        } else if global != 0
+            && let Some((moved, own)) = last.take()
+        {
+            // Not moved now: the title's own place back, if larp's is
+            // still there.
+            // SAFETY: as above.
+            unsafe {
+                let at = (global + 0x30) as *mut [f32; 3];
+                if at.read_unaligned().map(f32::to_bits) == moved.map(f32::to_bits) {
+                    at.write_unaligned(own);
+                }
+            }
         }
     }
     let r = original(owner, given);
     APPLYING.with(|a| a.set(before));
     r
 }
+
+/// The game camera's global frame (rows right, forward, up, position), 0
+/// while not known.
+static CAMERA_GLOBAL: AtomicUsize = AtomicUsize::new(0);
+
+/// The position larp last wrote into the global frame, and the title's own
+/// it replaced.
+static GLOBAL_MOVED: std::sync::Mutex<Option<([f32; 3], [f32; 3])>> = std::sync::Mutex::new(None);
 
 /// What a camera frame's sector counts are scaled by (`f32` bits; 0 while
 /// not known, when the frames' positions are taken as they are).
@@ -1967,6 +2008,9 @@ fn camera_apply_hook(blake3_hex: &str, base: usize) {
         println!("vr             6DoF from the picture only: no camera_apply for this build");
         return;
     };
+    if let Some(rva) = h.camera_frame {
+        CAMERA_GLOBAL.store(base + rva, Ordering::Relaxed);
+    }
     if let Some(rva) = h.camera_sector_scale {
         // SAFETY: two `f32` in the title's mapped image (its constants).
         let scale = unsafe { ((base + rva) as *const [f32; 2]).read_unaligned() };
