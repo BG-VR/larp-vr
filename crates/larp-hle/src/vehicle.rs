@@ -441,7 +441,7 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
 /// Whether the title's camera is its gameplay one, on the local player: in
 /// play, and no other camera director (cut scene, script, cinematic)
 /// rendering. VR `immersive` shows the screen otherwise.
-fn camera_on_player() -> bool {
+pub(crate) fn camera_on_player() -> bool {
     static LAST: AtomicU8 = AtomicU8::new(0);
     let base = BASE.load(Ordering::Acquire);
     let (on, director) = if base == 0 {

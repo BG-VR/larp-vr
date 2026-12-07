@@ -2014,7 +2014,7 @@ extern "system" fn shot_vector(
         && !start.is_null()
         && !end.is_null()
         && larp_hle::vehicle::local_player() == Some(shooter)
-        && larp_hle::firstperson::on()
+        && larp_hle::firstperson::on_player()
     {
         // SAFETY: the title's two vectors, just written by its function.
         unsafe {
