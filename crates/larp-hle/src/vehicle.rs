@@ -216,6 +216,9 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
     if vr {
         larp_gpu::vr::predict_riding_from(|| seat() != Seat::None);
+        if larp_gpu::vr::aim::wanted() {
+            crate::aimtarget::start(base);
+        }
     }
     if driving {
         KEYBOARD_DRIVING.store(true, Ordering::Relaxed);
@@ -683,6 +686,69 @@ pub fn equipped_weapon_hash() -> Option<u32> {
     }
     // SAFETY: `BASE` is set only for build 1.0.2.1 and `in_play` verified active gameplay.
     unsafe { equipped_weapon_hash_in(base) }
+}
+
+/// The local player's entity, while in play (with VR or a vehicle control
+/// on).
+pub fn local_player() -> Option<usize> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: a `.data` global of the image.
+    let player = unsafe { ((base + LOCAL_PLAYER) as *const u64).read_unaligned() };
+    ptr_ok(player).then_some(player as usize)
+}
+
+/// In play: the local player's ECS components, by id (the address of one,
+/// if the player has it).
+pub(crate) fn player_components_in_play() -> Option<impl Fn(usize) -> Option<u64>> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: the image's local player, pointer-checked.
+    let handle = unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return None;
+        }
+        ((player + 0x9c) as *const u32).read_unaligned()
+    };
+    // SAFETY: as in `ped_comp`.
+    Some(move |comp| unsafe { ped_comp(base, handle, comp) })
+}
+
+/// Copies up to `len` bytes at `at` onto `out`, page by page, stopping at
+/// the first page that can't be read: the count copied.
+pub(crate) fn copy_out(at: u64, len: usize, out: &mut Vec<u8>) -> usize {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut done = 0usize;
+    while done < len {
+        let from = at + done as u64;
+        let chunk = (0x1000 - (from as usize & 0xfff)).min(len - done);
+        let start = out.len();
+        out.resize(start + chunk, 0);
+        let mut got = 0usize;
+        // SAFETY: a copy from this process's own memory into `out`, which
+        // has room; an unreadable page fails the call instead of faulting.
+        let ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                from as *const core::ffi::c_void,
+                out[start..].as_mut_ptr().cast(),
+                chunk,
+                &mut got,
+            )
+        };
+        if ok == 0 || got != chunk {
+            out.truncate(start);
+            break;
+        }
+        done += chunk;
+    }
+    done
 }
 
 /// Returns `Some(true)` when the local player is unarmed (`WEAPON_UNARMED`),

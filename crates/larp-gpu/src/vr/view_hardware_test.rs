@@ -272,6 +272,7 @@ fn the_eyes_see_the_picture_from_where_they_are() {
         picture: [W as f32, H as f32],
         hud_apart: false,
         has_ui: false,
+        crosshair: None,
     };
     let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let eye = |rows, origin| Eye {
@@ -400,6 +401,7 @@ fn what_was_seen_fills_where_the_picture_does_not_reach() {
         picture: [W as f32, H as f32],
         hud_apart: false,
         has_ui: false,
+        crosshair: None,
     };
     let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let eye = |rows| Eye {
@@ -498,6 +500,7 @@ fn an_overlay_leaves_what_its_picture_does_not_truly_show() {
         picture: [W as f32, H as f32],
         hud_apart: false,
         has_ui: false,
+        crosshair: None,
     };
     // An eye half a metre right of the camera: the near red moves left
     // 8 px, the far green under 1, and between them is what the picture
@@ -618,6 +621,7 @@ fn a_floor_seen_from_beside_the_camera_has_no_seams() {
         picture: [PW as f32, PH as f32],
         hud_apart: false,
         has_ui: false,
+        crosshair: None,
     };
     let origin = [0.032f32, 0.01, 0.01];
     let eye = Eye {
@@ -750,6 +754,7 @@ fn the_gap_beside_a_near_post_shows_what_is_behind_it() {
         picture: [W as f32, H as f32],
         hud_apart: false,
         has_ui: false,
+        crosshair: None,
     };
     let mut view = View::new(&g.device, &g.queue, format).unwrap();
     let out = target(&g, format);
@@ -845,6 +850,7 @@ fn far_edges_against_the_sky_stay_where_they_are() {
         picture: [W as f32, H as f32],
         hud_apart: false,
         has_ui: false,
+        crosshair: None,
     };
     let mut view = View::new(&g.device, &g.queue, format).unwrap();
     for origin in [[0.032, 0.0, 0.0], [-0.032, 0.01, 0.0], [0.05, 0.02, 0.03]] {
@@ -945,6 +951,7 @@ fn the_distances_follow_the_pictures_edges() {
         picture: [W as f32, H as f32],
         hud_apart: false,
         has_ui: false,
+        crosshair: None,
     };
     let mut view = View::new(&g.device, &g.queue, format).unwrap();
     let out = target(&g, format);
@@ -987,6 +994,16 @@ fn panel_and_scene(
     bare_rects: &[([f32; 4], RECT)],
     rects: &[([f32; 4], RECT)],
     ui_rects: Option<&[([f32; 4], RECT)]>,
+) -> Option<(Vec<[u8; 4]>, Vec<[u8; 4]>)> {
+    panel_and_scene_aimed(bare_rects, rects, ui_rects, None)
+}
+
+/// As [`panel_and_scene`], with the controller's ray (`crosshair`).
+fn panel_and_scene_aimed(
+    bare_rects: &[([f32; 4], RECT)],
+    rects: &[([f32; 4], RECT)],
+    ui_rects: Option<&[([f32; 4], RECT)]>,
+    crosshair: Option<([f32; 3], [f32; 3])>,
 ) -> Option<(Vec<[u8; 4]>, Vec<[u8; 4]>)> {
     let g = gpu()?;
     let format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -1044,6 +1061,7 @@ fn panel_and_scene(
         picture: [W as f32, H as f32],
         hud_apart: true,
         has_ui: false,
+        crosshair,
     };
     let eye = Eye {
         rect: [0, 0, W, H],
@@ -1107,6 +1125,44 @@ fn the_corners_go_to_the_panel_and_marks_on_the_world_stay() {
         let p = pixel(&scene, x, y);
         assert!(near(p, want), "scene at {x},{y}: {p:?}, not {want:?}");
     }
+}
+
+#[test]
+#[ignore = "requires a D3D12 GPU"]
+fn the_crosshair_goes_where_the_controller_points() {
+    // A white crosshair in the picture's middle; the controller, at the
+    // camera, points at the pixel (48, 8) of the wall 10 m off: there,
+    // drawn a quarter of its size (one pixel).
+    let (x, y) = (48.5 / W as f32, 8.5 / H as f32);
+    let along = [(x - 0.5) * 2.0 * 1.0, (0.5 - y) * 2.0 * 0.5, -1.0];
+    let Some((_, scene)) = panel_and_scene_aimed(
+        &[],
+        &[([1.0, 1.0, 1.0, 1.0], rect(30, 14, 34, 18))],
+        None,
+        Some(([0.0, 0.0, 0.0], along)),
+    ) else {
+        return;
+    };
+    for (x, y, want) in [
+        (48, 8, [255, 255, 255, 255]),
+        (49, 8, GREY),
+        (32, 16, GREY),
+        (31, 15, GREY),
+        (40, 8, GREY),
+    ] {
+        let p = pixel(&scene, x, y);
+        assert!(near(p, want), "scene at {x},{y}: {p:?}, not {want:?}");
+    }
+    // Without the controller steering, it stays in the middle.
+    let Some((_, scene)) =
+        panel_and_scene(&[], &[([1.0, 1.0, 1.0, 1.0], rect(31, 15, 33, 17))], None)
+    else {
+        return;
+    };
+    let p = pixel(&scene, 32, 16);
+    assert!(near(p, [255, 255, 255, 255]), "unsteered: {p:?}");
+    let p = pixel(&scene, 48, 8);
+    assert!(near(p, GREY), "unsteered at 48,8: {p:?}");
 }
 
 #[test]

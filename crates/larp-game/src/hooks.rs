@@ -1272,6 +1272,29 @@ pub struct Hooks {
     /// `+0xA4`), calling `viewport_perspective` for it. One caller
     /// (title+0x4A24896). Detoured for VR `immersive` 6DoF.
     pub camera_apply: Option<Function>,
+    /// `shot_vector(weapon_info, shooter, matrix, start, end, six flags)`:
+    /// the start and end (16-byte vectors, world) of a shot or aim ray,
+    /// from the camera when the shooter is the player; the weapon's aim
+    /// (title+0x2C2FDD0, for its ray end at weapon `+0x15E0`) and firing
+    /// call it, 22 places in all. Detoured for VR controller aiming
+    /// (`larp_gpu::vr::aim`).
+    pub shot_vector: Option<Function>,
+    /// `palette_build(skeleton, out, flags, remap, count, b, b)`: a skinned
+    /// thing's bone palette for this frame, allocated in the frame's memory
+    /// (`out`: its address, then the count of 3x4 matrices) and built from
+    /// the skeleton's pose and inverse binds (title+0x4E333F0). Detoured for
+    /// the VR hands (`larp_hle::arms`: the player's arms posed onto the
+    /// controllers for it, and put back after).
+    pub palette_build: Option<Function>,
+    /// `palette_build_too(out, skeleton, remap, count, flag)`: the same
+    /// from the skeleton's object matrices (title+0x534DBA0 or inline).
+    pub palette_build_too: Option<Function>,
+    /// `gun_attach(entity, out, flag) -> bool`: an attached entity's world
+    /// matrix (64 B: three rows, then its packed place) from its parent's
+    /// and its offset, before the attachment update sets it. Detoured for
+    /// the VR hands: the player's gun in first person put on the right
+    /// controller (`larp_hle::aimtarget::gun_placed`).
+    pub gun_attach: Option<Function>,
     /// Offset in the image of the two `f32` a camera frame's sector counts
     /// are scaled by: the frame's position row holds the place within a
     /// sector in x, y, z and, in its fourth float's bits, the sector's x and
@@ -1986,6 +2009,30 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push r15; push r14; push rsi.
         rva: 0x87_4E80,
         entry: &[0x41, 0x57, 0x41, 0x56, 0x56],
+        rip_relative: &[],
+    }),
+    shot_vector: Some(Function {
+        // push r15; push r14; push r13.
+        rva: 0x103_BC40,
+        entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+        rip_relative: &[],
+    }),
+    palette_build: Some(Function {
+        // push r15; push r14; push r13.
+        rva: 0x4E3_32B0,
+        entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+        rip_relative: &[],
+    }),
+    palette_build_too: Some(Function {
+        // push r15; push r14; push r12.
+        rva: 0x534_D620,
+        entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54],
+        rip_relative: &[],
+    }),
+    gun_attach: Some(Function {
+        // mov rax,rcx; mov rcx,rdx (then mov rdx,rax; jmp title+0x4FAA1E0).
+        rva: 0x4FA_A1D0,
+        entry: &[0x48, 0x89, 0xC8, 0x48, 0x89, 0xD1],
         rip_relative: &[],
     }),
     // 32 m and 32 m.
