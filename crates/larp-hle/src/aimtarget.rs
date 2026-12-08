@@ -88,10 +88,14 @@ pub(crate) struct Hold {
 }
 
 /// The camera and the controller now, if the player's aim was turned lately
-/// and the controller's aim is given.
+/// and the controller's aim is given; none in a vehicle, where the hands
+/// and what they hold keep the title's pose (on the wheel, the stick).
 pub(crate) fn hold() -> Option<Hold> {
     let at = TURNED.load(Ordering::Acquire);
     if at == 0 || now_ms().saturating_sub(at) > 200 {
+        return None;
+    }
+    if seated() {
         return None;
     }
     let [o, along, _, _] = last_rays()?;
@@ -101,6 +105,19 @@ pub(crate) fn hold() -> Option<Hold> {
     let (hand, controller) = larp_gpu::vr::aim::hand(o)?;
     let left = larp_gpu::vr::aim::left_hand(o);
     Some(Hold { eye: o, camera: [f, l, u], hand, controller, left })
+}
+
+/// Whether the player is in a vehicle, as the seat was last read (at most
+/// 100 ms ago: [`hold`] is asked for every skeleton and attachment drawn).
+fn seated() -> bool {
+    static READ_AT: AtomicU64 = AtomicU64::new(0);
+    static SEATED: AtomicBool = AtomicBool::new(false);
+    let now = now_ms();
+    if now.saturating_sub(READ_AT.load(Ordering::Relaxed)) > 100 {
+        READ_AT.store(now, Ordering::Relaxed);
+        SEATED.store(crate::vehicle::seat() != crate::vehicle::Seat::None, Ordering::Relaxed);
+    }
+    SEATED.load(Ordering::Relaxed)
 }
 
 /// The title's aim from `start` to `end` along the right controller instead,
