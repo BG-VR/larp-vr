@@ -1466,6 +1466,10 @@ fn run(
     IMMERSIVE.store(immersive, Ordering::Release);
     let mut gpu = gpu::Gpu::new(device, queue, format)
         .map_err(|e| format!("no drawing for the headset: {e}"))?;
+    // The view's shaders take a second or more to compile: started now, on
+    // their own thread, so that nothing waits for them at the first 3D
+    // picture or the first switch to `immersive`.
+    view::warm();
     tracing::info!(format = format.0, curved, mode = ?settings.mode, "VR: session made; put the headset on");
     println!(
         "vr             session made ({}): put the headset on{}",
@@ -1487,8 +1491,10 @@ fn run(
     // without it is drawn into both halves rather than the swapchain made
     // again each time.
     let mut two_wide = (false, (0u32, 0u32));
-    // The immersive drawing, made at its first use (`None` inside: it
-    // could not be), its swapchain, and each eye's size: the runtime's own.
+    // The drawing from a picture's depth (`immersive`'s eyes, and the
+    // screen's two in 3D), made at its first use once its shaders are
+    // compiled (`None` inside: it could not be); `immersive`'s swapchain,
+    // and each eye's size: the runtime's own.
     let mut immersive_view: Option<Option<view::View>> = None;
     let mut view_chain: Option<Chain> = None;
     // `immersive`'s interface panel (`hud`): its swapchain, the picture
@@ -1657,16 +1663,7 @@ fn run(
             }
         }
         if let (true, true, Some(picture), Some(at)) = (immersive, on_player.on, deep, head_now) {
-            if immersive_view.is_none() {
-                immersive_view = Some(match view::View::new(device, queue, format) {
-                    Ok(v) => Some(v),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "VR: no immersive drawing; the screen shows instead");
-                        None
-                    }
-                });
-            }
-            if let Some(Some(drawing)) = immersive_view.as_mut() {
+            if let Some(drawing) = view_made(&mut immersive_view, device, queue, format) {
                 let located = session
                     .locate_views(xr::ViewConfigurationType::PRIMARY_STEREO, time, &local)
                     .ok()
@@ -1899,6 +1896,7 @@ fn run(
                             hud_apart: panel_on && shown.bare.is_some(),
                             has_ui: false,
                             whole_hud: WHOLE_INTERFACE.get().is_some_and(|f| f()),
+                            nearest: 0.0,
                             // The crosshair to where the right controller
                             // points, while it steers the title's aim (with
                             // the interface apart: the crosshair is then
@@ -2087,7 +2085,13 @@ fn run(
                 );
             }
             if let Some(chain) = chain.as_mut() {
-                let draws = draws(&picture, stereo, two, eye, settings);
+                // In 3D, the two eyes from the picture's depth as
+                // `immersive`'s are; flat in both halves until the view
+                // can be made (its shaders compiling).
+                let depth_eyes = stereo
+                    .then(|| screen_eyes(&picture, eye, settings))
+                    .flatten()
+                    .filter(|_| view_made(&mut immersive_view, device, queue, format).is_some());
                 let index = chain
                     .swapchain
                     .acquire_image()
@@ -2096,7 +2100,13 @@ fn run(
                     .swapchain
                     .wait_image(xr::Duration::INFINITE)
                     .map_err(xr_error("image wait"))?;
-                let result = gpu.draw(&picture, &chain.images[index as usize], &draws);
+                let image = &chain.images[index as usize];
+                let result = match (depth_eyes, immersive_view.as_mut()) {
+                    (Some((common, eyes)), Some(Some(drawing))) => {
+                        drawing.draw(&picture, &common, image, &eyes, 0, None)
+                    }
+                    _ => gpu.draw(&picture, image, &draws(&picture, two, eye, settings)),
+                };
                 chain
                     .swapchain
                     .release_image()
@@ -2187,67 +2197,114 @@ fn run(
     }
 }
 
-/// The draws of a picture: one flat, the two eyes side by side, each `eye`
-/// big, or (`two` without `stereo`) the flat picture in both halves.
-fn draws(
-    picture: &Picture,
-    stereo: bool,
-    two: bool,
-    eye: (u32, u32),
-    settings: &Settings,
-) -> Vec<gpu::Draw> {
-    let mut params = gpu::Params {
+/// The flat draws of a picture: one, or (`two`) the picture in both
+/// halves, each `eye` big.
+fn draws(picture: &Picture, two: bool, eye: (u32, u32), _settings: &Settings) -> Vec<gpu::Draw> {
+    let params = gpu::Params {
         mode: decode_mode(picture.format),
         paper_white: crate::hdr::paper_white(),
-        out_width: eye.0 as f32,
+    };
+    let halves: &[u32] = if two { &[0, eye.0] } else { &[0] };
+    halves
+        .iter()
+        .map(|&x| gpu::Draw {
+            rect: [x, 0, eye.0, eye.1],
+            params,
+        })
+        .collect()
+}
+
+/// The shared view, made at the first call once its shaders are compiled
+/// ([`view::ready`]); `None` while they are not, or if it could not be
+/// made (then for good: the flat screen shows instead).
+fn view_made<'a>(
+    slot: &'a mut Option<Option<view::View>>,
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    format: DXGI_FORMAT,
+) -> Option<&'a mut view::View> {
+    if slot.is_none() {
+        if !view::ready() {
+            return None;
+        }
+        *slot = Some(match view::View::new(device, queue, format) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                tracing::warn!(error = %e, "VR: no drawing from depth; the flat screen shows instead");
+                None
+            }
+        });
+    }
+    slot.as_mut().and_then(Option::as_mut)
+}
+
+/// `screen`'s two eyes in 3D (side by side, each `eye` big), drawn from
+/// the picture's depth as `immersive`'s are. A point `z` away stands
+/// `a / z - b` pixels to the side in each eye (left eye: to the right):
+/// `b` the strength, the points at the convergence distance in the
+/// screen's plane, nearer ones in front of it (no more than 6% of its
+/// width: nearer than that are taken to be there) and farther ones behind.
+/// So each eye is a camera beside the picture's (`a` makes its place) with
+/// its view moved across (`b`), and the interface at the convergence
+/// distance, in the screen's plane.
+fn screen_eyes(
+    picture: &Picture,
+    eye: (u32, u32),
+    settings: &Settings,
+) -> Option<(view::Common, [view::Eye; 2])> {
+    let frame = picture.frame?;
+    let width = eye.0.max(1) as f32;
+    let (a, b, umax) = screen_shifts(width, settings.strength, settings.convergence);
+    // Any field of view does: the shifts are in pixels.
+    let tan = [1.0f32, picture.height as f32 / picture.width.max(1) as f32];
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let common = view::Common {
+        mode: decode_mode(picture.format),
+        paper_white: crate::hdr::paper_white(),
+        use_bare: picture.bare.is_some() && !testing(Test::Flattening),
         hud_threshold: 0.03,
-        ..Default::default()
+        render: [frame.render[0].max(1) as f32, frame.render[1].max(1) as f32],
+        near: frame.near,
+        far: frame.far,
+        inverted: frame.inverted,
+        hud_z: settings.convergence,
+        src_tan: tan,
+        axes: identity,
+        fill: 0.0,
+        picture: [picture.width as f32, picture.height as f32],
+        hud_apart: false,
+        has_ui: false,
+        whole_hud: false,
+        crosshair: None,
+        nearest: if b > 0.0 { a / (umax + b) } else { 0.0 },
     };
-    let (Some(frame), true) = (picture.frame, stereo) else {
-        let halves: &[u32] = if two { &[0, eye.0] } else { &[0] };
-        return halves
-            .iter()
-            .map(|&x| gpu::Draw {
-                rect: [x, 0, eye.0, eye.1],
-                eye: false,
-                params,
-            })
-            .collect();
+    let eye_at = |sign: f32, x: u32| {
+        let (origin, moved) = screen_eye(sign, a, b, width, tan[0]);
+        view::Eye {
+            rect: [x, 0, eye.0, eye.1],
+            tan: [-tan[0] + moved, tan[0] + moved, tan[1], -tan[1]],
+            rows: identity,
+            origin: [origin, 0.0, 0.0],
+            overlay: false,
+        }
     };
-    let width = eye.0 as f32;
-    let b = settings.strength * 0.015 * width;
-    let (a, umin, umax, hud) = (b * settings.convergence, -b, 0.06 * width, 0.0);
-    params.a_px = a;
-    params.b_px = b;
-    params.umin_px = umin;
-    params.umax_px = umax.max(umin + 1.0);
-    params.u_hud_px = hud;
-    params.near = frame.near;
-    params.far = frame.far;
-    params.inverted = u32::from(frame.inverted);
-    params.use_bare = u32::from(picture.bare.is_some() && !testing(Test::Flattening));
-    params.render_w = frame.render[0].max(1) as f32;
-    params.render_h = frame.render[1].max(1) as f32;
-    let left = gpu::Params {
-        eye_sign: 1.0,
-        ..params
-    };
-    let right = gpu::Params {
-        eye_sign: -1.0,
-        ..params
-    };
-    vec![
-        gpu::Draw {
-            rect: [0, 0, eye.0, eye.1],
-            eye: true,
-            params: left,
-        },
-        gpu::Draw {
-            rect: [eye.0, 0, eye.0, eye.1],
-            eye: true,
-            params: right,
-        },
-    ]
+    Some((common, [eye_at(1.0, 0), eye_at(-1.0, eye.0)]))
+}
+
+/// `screen`'s `a` and `b` (pixels; see [`screen_eyes`]) for eyes `width`
+/// pixels wide, and the most a point comes in front of the screen.
+fn screen_shifts(width: f32, strength: f32, convergence: f32) -> (f32, f32, f32) {
+    let b = strength * 0.015 * width;
+    (b * convergence, b, 0.06 * width)
+}
+
+/// An eye of `screen` (`sign` 1: the left, -1: the right) as an
+/// `immersive` one: its place to the side of the camera's (`x`, in the
+/// picture's metres), and how far its view's tangents are moved across, for
+/// a point `z` away to stand `sign * (a / z - b)` pixels to the side in
+/// eyes `width` pixels wide (`tan`: the tangent of half the view's width).
+fn screen_eye(sign: f32, a: f32, b: f32, width: f32, tan: f32) -> (f32, f32) {
+    (-sign * a * 2.0 * tan / width, sign * b * 2.0 * tan / width)
 }
 
 /// How the shaders read a picture of `format`: sRGB (0), scRGB (1) or
@@ -2707,8 +2764,7 @@ mod tests {
     #[test]
     fn eyes_shift_near_points_towards_the_nose_side_and_far_ones_apart() {
         // A screen picture: 1920 wide eyes, convergence 5, strength 1.
-        let b = 0.015 * 1920.0;
-        let a = b * 5.0;
+        let (a, b, _) = screen_shifts(1920.0, 1.0, 5.0);
         let shift = |z: f32| a / z - b;
         assert!(
             shift(5.0).abs() < 1e-3,
@@ -2719,5 +2775,27 @@ mod tests {
             shift(1e9) < 0.0 && (shift(1e9) + b).abs() < 1e-3,
             "far: uncrossed by b"
         );
+    }
+}
+
+#[cfg(test)]
+mod screen_tests {
+    use super::*;
+
+    #[test]
+    fn a_screen_eye_as_a_camera_shifts_points_as_the_screen_does() {
+        let width = 1920.0f32;
+        let (a, b, _) = screen_shifts(width, 1.5, 4.0);
+        for (sign, tan) in [(1.0f32, 1.0f32), (-1.0, 1.0), (1.0, 0.7)] {
+            let (x, moved) = screen_eye(sign, a, b, width, tan);
+            for z in [0.5f32, 1.0, 4.0, 30.0, 1e6] {
+                // Straight ahead of the camera, `z` away: where the eye's
+                // view (its tangents moved across) sees it, in pixels from
+                // its middle.
+                let seen = ((0.0 - x) / z - moved) / (2.0 * tan) * width;
+                let want = sign * (a / z - b);
+                assert!((seen - want).abs() < 1e-2, "eye {sign}, {z} m: {seen} px, not {want}");
+            }
+        }
     }
 }

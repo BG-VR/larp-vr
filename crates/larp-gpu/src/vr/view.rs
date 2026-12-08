@@ -32,6 +32,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 
+use std::sync::OnceLock;
+
 use super::{Picture, transition, transition_sub};
 
 const SOURCE: &str = r#"
@@ -82,6 +84,8 @@ cbuffer Params : register(b0) {
 #define FLAGS asuint(g[12].x)
 // The level of the pyramid of nearest distances being made (`reduce`).
 #define REDUCE_LEVEL asuint(g[12].y)
+// The nearest the picture's surfaces are taken to be (`Common::nearest`).
+#define NEAREST g[12].z
 // The interface is drawn apart, on its panel: where the panel shows it
 // (`on_panel`) the scene is the colour without it, and elsewhere (marks
 // on the world, in the picture's middle) it stays on the scene, on the
@@ -321,6 +325,24 @@ bool beyond(float z, float near_z) {
     return z > near_z * 1.03 + 0.005;
 }
 
+// How far apart (picture pixels) the eye sees two points `near_z` and
+// `far_z` away that the picture has side by side: their parallax from the
+// eye's place beside the camera's.
+float parallax(float near_z, float far_z) {
+    return length(ORIGIN) * PIC.x / (2.0 * SRC_TAN.x) * (1.0 / max(near_z, 1e-4) - 1.0 / max(far_z, 1e-4));
+}
+
+// A jump in depth between `z` and `zq` that the eye sees: the two
+// surfaces apart, and moved apart by half a pixel or more. Far off (a
+// building before the hills) they are barely moved apart: drawn as the
+// picture has them, its pixels blended across the edge, not held to whole
+// pixels (jagged) nor filled from beside it.
+bool seen_apart(float z, float zq) {
+    float n = min(z, zq);
+    float f = max(z, zq);
+    return beyond(f, n) && parallax(n, f) >= 0.5;
+}
+
 // How many of the far surface's pixels beside a near thing's edge carry
 // some of the near thing's colour (the title's smoothing of edges, and
 // its picture made larger than it drew it): where the eyes see past the
@@ -332,8 +354,15 @@ static const float BAND = 3.0;
 // behind it (not a steep floor's step).
 static const float NEAR_EDGE = 3.0;
 
-// Prep: the picture's distance at each of its pixels.
+float prep_at(Corner c);
+
+// Prep: the picture's distance at each of its pixels (no nearer than
+// `NEAREST`).
 float prep(Corner c) : SV_Target {
+    return max(prep_at(c), NEAREST);
+}
+
+float prep_at(Corner c) {
     if (USE_BARE != 0u && !HUD_APART) {
         float3 apart = abs(full.SampleLevel(smooth, c.uv, 0).rgb - bare.SampleLevel(smooth, c.uv, 0).rgb);
         if (max(apart.r, max(apart.g, apart.b)) > HUD_THRESHOLD) {
@@ -441,14 +470,17 @@ float3 gap_fill(float3 o, float3 d, float2 px, float2 e, float near_z) {
     float2 hidden = to_pixel(o + d * ((far_z + o.z) / -d.z));
     float into = max(dot(hidden - edge, e), 0.0);
     float reach = clamp(into, 1.0, 48.0);
+    // Past the band of the near thing's colour beside its edge, where it
+    // has one (`BAND`).
+    float skip = (near_z < NEAR_EDGE && near_z * 1.4 < far_z) ? BAND : 0.0;
     float2 across = float2(-e.y, e.x);
-    // Past the edge's band (`BAND`), eight points spread over the stretch;
+    // Eight points spread over the stretch;
     // those on the far surface (not on another near thing, nor past the
     // picture's edge).
     float3 sum = float3(0.0, 0.0, 0.0);
     float n = 0.0;
     [unroll] for (uint k = 0u; k < 8u; k++) {
-        float along = BAND + 0.5 + reach * (float(k) + 0.5) / 8.0;
+        float along = skip + 0.5 + reach * (float(k) + 0.5) / 8.0;
         float side = (frac(float(k) * 0.618034) - 0.5) * reach;
         float2 q = edge - e * along + across * side;
         if (all(q >= 0.0) && all(q < PIC) && beyond(zmap.Load(int3(int2(q), 0)), near_z)) {
@@ -461,7 +493,7 @@ float3 gap_fill(float3 o, float3 d, float2 px, float2 e, float near_z) {
     if (n > 0.0) {
         return sum / n;
     }
-    return decode(scene_at(clamp(edge - e * (BAND + 0.5), 0.0, PIC - 1.0) / PIC));
+    return decode(scene_at(clamp(edge - e * (skip + 0.5), 0.0, PIC - 1.0) / PIC));
 }
 
 float2 equirect(float3 w) {
@@ -546,10 +578,10 @@ float2 crisp(float2 px) {
     int2 toward = int2(clamp(mid + sign(off), float2(0.0, 0.0), PIC - 1.0));
     float zx = zmap.Load(int3(toward.x, int(mid.y), 0));
     float zy = zmap.Load(int3(int(mid.x), toward.y, 0));
-    if (beyond(zx, z) || beyond(z, zx)) {
+    if (seen_apart(zx, z)) {
         off.x = 0.0;
     }
-    if (beyond(zy, z) || beyond(z, zy)) {
+    if (seen_apart(zy, z)) {
         off.y = 0.0;
     }
     return (mid + off) / PIC;
@@ -681,7 +713,7 @@ float4 view(Corner c) : SV_Target {
                 // thing's edge, with what the ray sees behind it not in
                 // the picture.
                 float before = nearest_at(0, int2(floor(p - dir * 0.5)));
-                outcome = beyond(before, z) ? 2u : 1u;
+                outcome = seen_apart(before, z) ? 2u : 1u;
                 at_px = p;
                 near_z = z;
             }
@@ -769,6 +801,10 @@ pub(crate) struct Common {
     /// metres, and direction), while it steers the title's aim: the
     /// crosshair is moved to where it meets the picture (with `hud_apart`).
     pub crosshair: Option<([f32; 3], [f32; 3])>,
+    /// The nearest the picture's surfaces are taken to be, in its (scaled)
+    /// metres: nearer ones as if there (`screen`'s limit on how far in
+    /// front of the screen a point comes; 0: none).
+    pub nearest: f32,
 }
 
 /// One eye: its rectangle in the swapchain image, the tangents of its
@@ -831,7 +867,7 @@ fn params(c: &Common, eye: Option<&Eye>) -> Params {
     g[12] = [
         bits(u32::from(c.hud_apart) | u32::from(c.has_ui) << 1 | u32::from(c.whole_hud) << 2),
         0.0,
-        0.0,
+        c.nearest,
         0.0,
     ];
     if let Some((o, d)) = c.crosshair {
@@ -860,6 +896,28 @@ fn hiz_size(picture: (u32, u32)) -> (u32, u32) {
 /// The panorama's size: about 11 pixels a degree across.
 const PANORAMA: (u32, u32) = (4096, 2048);
 const PANORAMA_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+/// What a slot's distances were made from: the picture, and what of the
+/// draw's constants the prep reads (`screen` and `immersive` share the
+/// view, each with its own).
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Prepped {
+    serial: u64,
+    hud_z: u32,
+    nearest: u32,
+    flags: u32,
+}
+
+impl Prepped {
+    fn of(picture: &Picture, c: &Common) -> Prepped {
+        Prepped {
+            serial: picture.serial,
+            hud_z: c.hud_z.to_bits(),
+            nearest: c.nearest.to_bits(),
+            flags: u32::from(c.use_bare) | u32::from(c.hud_apart) << 1,
+        }
+    }
+}
 
 pub(crate) struct View {
     device: ID3D12Device,
@@ -890,7 +948,7 @@ pub(crate) struct View {
     /// level, [`HIZ_LEVELS`] mips).
     zmap: [Option<(ID3D12Resource, ID3D12Resource, (u32, u32))>; 2],
     /// The serial of the picture whose distances (and panorama) are made.
-    prepped: [u64; 2],
+    prepped: [Prepped; 2],
     pano: ID3D12Resource,
     /// The panorama was cleared (at the first draw).
     pano_cleared: bool,
@@ -945,13 +1003,70 @@ fn committed_mips(
     texture.ok_or_else(windows::core::Error::empty)
 }
 
+/// The draws' compiled shaders.
+struct Shaders {
+    vs: Vec<u8>,
+    prep: Vec<u8>,
+    panorama: Vec<u8>,
+    view: Vec<u8>,
+    hud: Vec<u8>,
+    coverage: Vec<u8>,
+    reduce: Vec<u8>,
+}
+
+static SHADERS: OnceLock<Result<Shaders, String>> = OnceLock::new();
+
+/// The shaders, compiled at the first call (a second or more: the view's
+/// is long); a call while another compiles them waits for it.
+fn shaders() -> &'static Result<Shaders, String> {
+    SHADERS.get_or_init(|| {
+        use windows::core::s;
+        let ps = |entry| crate::host::compile(SOURCE, entry, s!("ps_5_1")).map_err(|e| e.to_string());
+        Ok(Shaders {
+            vs: crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).map_err(|e| e.to_string())?,
+            prep: ps(s!("prep"))?,
+            panorama: ps(s!("panorama"))?,
+            view: ps(s!("view"))?,
+            hud: ps(s!("hud"))?,
+            coverage: ps(s!("coverage"))?,
+            reduce: ps(s!("reduce"))?,
+        })
+    })
+}
+
+/// Starts compiling the shaders on a thread of their own, once: the
+/// headset's thread does not stop for them when the view is first wanted.
+pub(crate) fn warm() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("larp-vr-shaders".into())
+            .spawn(|| {
+                let started = std::time::Instant::now();
+                match shaders() {
+                    Ok(_) => tracing::info!(
+                        ms = started.elapsed().as_millis() as u64,
+                        "VR: immersive shaders compiled"
+                    ),
+                    Err(e) => tracing::warn!(error = %e, "VR: immersive shaders did not compile"),
+                }
+            });
+    });
+}
+
+/// Whether [`View::new`] can be made without waiting for the shaders (it
+/// starts them compiling if they are not).
+pub(crate) fn ready() -> bool {
+    warm();
+    SHADERS.get().is_some()
+}
+
 impl View {
     pub(crate) fn new(
         device: &ID3D12Device,
         queue: &ID3D12CommandQueue,
         format: DXGI_FORMAT,
     ) -> windows::core::Result<View> {
-        use windows::core::s;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
             NumDescriptors: 9,
@@ -1010,13 +1125,17 @@ impl View {
             pStaticSamplers: samplers.as_ptr(),
             Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
         };
-        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let prep_ps = crate::host::compile(SOURCE, s!("prep"), s!("ps_5_1"))?;
-        let pano_ps = crate::host::compile(SOURCE, s!("panorama"), s!("ps_5_1"))?;
-        let view_ps = crate::host::compile(SOURCE, s!("view"), s!("ps_5_1"))?;
-        let hud_ps = crate::host::compile(SOURCE, s!("hud"), s!("ps_5_1"))?;
-        let cover_ps = crate::host::compile(SOURCE, s!("coverage"), s!("ps_5_1"))?;
-        let reduce_ps = crate::host::compile(SOURCE, s!("reduce"), s!("ps_5_1"))?;
+        let Shaders {
+            vs,
+            prep: prep_ps,
+            panorama: pano_ps,
+            view: view_ps,
+            hud: hud_ps,
+            coverage: cover_ps,
+            reduce: reduce_ps,
+        } = shaders()
+            .as_ref()
+            .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.as_str()))?;
         // SAFETY: descriptions point at live data through each call; the
         // blob's bytes are used before it is dropped.
         unsafe {
@@ -1118,7 +1237,7 @@ impl View {
                 targets,
                 format,
                 zmap: [None, None],
-                prepped: [0; 2],
+                prepped: [Prepped::default(); 2],
                 pano,
                 pano_cleared: false,
                 reading: Vec::new(),
@@ -1179,12 +1298,13 @@ impl View {
                 )?,
                 size,
             ));
-            self.prepped[slot] = 0;
+            self.prepped[slot] = Prepped::default();
         }
         let Some((zmap, hiz, _)) = self.zmap[slot].clone() else {
             return Ok(());
         };
-        let fresh = self.prepped[slot] != picture.serial;
+        let prepped = Prepped::of(picture, common);
+        let fresh = self.prepped[slot] != prepped;
         let bare = picture.bare.as_ref().unwrap_or(&picture.texture);
         let srv_mips = |texture: &ID3D12Resource, format: DXGI_FORMAT, at: u32, mips: (u32, u32)| {
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1495,7 +1615,7 @@ impl View {
             self.sent += 1;
             self.queue.Signal(&self.fence, self.sent)?;
         }
-        self.prepped[slot] = picture.serial;
+        self.prepped[slot] = prepped;
         sources.push(zmap);
         sources.push(hiz);
         sources.push(self.pano.clone());
@@ -1555,6 +1675,7 @@ mod tests {
             hud_apart: false,
             has_ui: false,
             whole_hud: false,
+            nearest: 0.0,
             crosshair: None,
         };
         let eye = Eye {

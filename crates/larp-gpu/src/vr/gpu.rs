@@ -1,16 +1,6 @@
-//! The `larp-vr` thread's drawing: the newest picture into a swapchain
-//! image, flat (one view) or as two eyes made from the title's depth.
-//!
-//! The two eyes are made from one picture and its depth (depth-image-based
-//! rendering): each pixel of an eye is looked for along its row in the
-//! picture, where a point at distance `z` stands `a / z - b` pixels to the
-//! side (left eye: to the right; right eye: to the left), the nearest point
-//! that lands on the pixel winning. `b = 0` makes two parallel cameras an
-//! eye-distance apart (`immersive`); `b > 0` puts the points at distance
-//! `a / b` in the screen's plane, nearer ones in front of it and farther
-//! ones behind (`screen`). Where the title's interface covers the picture
-//! (it differs from the colour without the interface), the interface's own
-//! distance is used, so it stays flat and readable.
+//! The `larp-vr` thread's flat drawing: the newest picture into a
+//! swapchain image, once or in both halves. (Two eyes from the picture's
+//! depth are drawn by `view`, for `screen` as for `immersive`.)
 //!
 //! Every draw writes linear light: the swapchain's sRGB format encodes it.
 
@@ -30,20 +20,6 @@ SamplerState smooth : register(s0);
 cbuffer Params : register(b0) {
     uint mode;
     float paper_white_nits;
-    float eye_sign;
-    float a_px;
-    float b_px;
-    float umax_px;
-    float near_z;
-    float far_z;
-    uint inverted;
-    uint use_bare;
-    float u_hud_px;
-    float out_width;
-    float render_w;
-    float render_h;
-    float umin_px;
-    float hud_threshold;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -83,71 +59,6 @@ float3 decode(float3 rgb) {
 float4 flat(Corner c) : SV_Target {
     return float4(decode(full.SampleLevel(smooth, c.uv, 0).rgb), 1.0);
 }
-float distance_at(float d) {
-    // The title's depth, to a distance along the view (its planes; the far
-    // one may be endless).
-    if (inverted != 0u) {
-        return far_z > 1e6 ? near_z / max(d, 1e-7)
-                           : near_z * far_z / max(near_z + d * (far_z - near_z), 1e-7);
-    }
-    return far_z > 1e6 ? near_z / max(1.0 - d, 1e-7)
-                       : near_z * far_z / max(far_z - d * (far_z - near_z), 1e-7);
-}
-// How far the point of the picture at column `x` (pixels) of row `v`
-// stands to the side in this eye.
-float shift_at(float x, float v) {
-    float2 uv = float2(x / out_width, v);
-    if (uv.x < 0.0 || uv.x > 1.0) {
-        return umin_px;
-    }
-    if (use_bare != 0u) {
-        float3 a = full.SampleLevel(smooth, uv, 0).rgb;
-        float3 b = bare.SampleLevel(smooth, uv, 0).rgb;
-        float3 apart = abs(a - b);
-        if (max(apart.r, max(apart.g, apart.b)) > hud_threshold) {
-            return u_hud_px;
-        }
-    }
-    int2 p = int2(min(uv * float2(render_w, render_h), float2(render_w - 1.0, render_h - 1.0)));
-    float z = distance_at(depth.Load(int3(p, 0)));
-    return clamp(a_px / max(z, 1e-4) - b_px, umin_px, umax_px);
-}
-float4 eye(Corner c) : SV_Target {
-    float x = c.uv.x * out_width;
-    float v = c.uv.y;
-    const uint STEPS = 40u;
-    float stride = (umax_px - umin_px) / float(STEPS);
-    float hit = umin_px;
-    float missed = umax_px;
-    // From the nearest a point can be to the farthest: the first point
-    // found that reaches this pixel is the one in front.
-    [loop] for (uint i = 0u; i <= STEPS; i++) {
-        float t = umax_px - stride * float(i);
-        if (shift_at(x - eye_sign * t, v) >= t) {
-            hit = t;
-            break;
-        }
-        missed = t;
-    }
-    if (hit < missed) {
-        float lo = hit;
-        float hi = missed;
-        [unroll] for (uint k = 0u; k < 5u; k++) {
-            float mid = 0.5 * (lo + hi);
-            if (shift_at(x - eye_sign * mid, v) >= mid) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        hit = lo;
-    }
-    float2 uv = float2((x - eye_sign * hit) / out_width, v);
-    if (uv.x < 0.0 || uv.x > 1.0) {
-        return float4(0.0, 0.0, 0.0, 1.0);
-    }
-    return float4(decode(full.SampleLevel(smooth, uv, 0).rgb), 1.0);
-}
 "#;
 
 /// The draw's constants, as the shader's `Params`.
@@ -156,28 +67,13 @@ float4 eye(Corner c) : SV_Target {
 pub(crate) struct Params {
     pub mode: u32,
     pub paper_white: f32,
-    pub eye_sign: f32,
-    pub a_px: f32,
-    pub b_px: f32,
-    pub umax_px: f32,
-    pub near: f32,
-    pub far: f32,
-    pub inverted: u32,
-    pub use_bare: u32,
-    pub u_hud_px: f32,
-    pub out_width: f32,
-    pub render_w: f32,
-    pub render_h: f32,
-    pub umin_px: f32,
-    pub hud_threshold: f32,
 }
 const PARAMS: u32 = (size_of::<Params>() / 4) as u32;
-const _: () = assert!(PARAMS == 16);
+const _: () = assert!(PARAMS == 2);
 
-/// One draw: into `rect` of the image, flat or as an eye.
+/// One draw: the picture flat into `rect` of the image.
 pub(crate) struct Draw {
     pub rect: [u32; 4],
-    pub eye: bool,
     pub params: Params,
 }
 
@@ -193,7 +89,6 @@ pub(crate) struct Gpu {
     event: HANDLE,
     root: ID3D12RootSignature,
     flat: ID3D12PipelineState,
-    eye: ID3D12PipelineState,
     views: ID3D12DescriptorHeap,
     step: u32,
     targets: ID3D12DescriptorHeap,
@@ -261,7 +156,6 @@ impl Gpu {
         };
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
         let flat_ps = crate::host::compile(SOURCE, s!("flat"), s!("ps_5_1"))?;
-        let eye_ps = crate::host::compile(SOURCE, s!("eye"), s!("ps_5_1"))?;
         // SAFETY: descriptions point at live data through each call; the
         // blob's bytes are used before it is dropped.
         unsafe {
@@ -306,7 +200,6 @@ impl Gpu {
                 })
             };
             let flat = pipeline(&flat_ps)?;
-            let eye = pipeline(&eye_ps)?;
             let views: ID3D12DescriptorHeap =
                 device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -338,7 +231,6 @@ impl Gpu {
                 event,
                 root,
                 flat,
-                eye,
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                 views,
@@ -450,7 +342,7 @@ impl Gpu {
             );
             for draw in draws {
                 let [x, y, w, h] = draw.rect;
-                list.SetPipelineState(if draw.eye { &self.eye } else { &self.flat });
+                list.SetPipelineState(&self.flat);
                 list.SetGraphicsRoot32BitConstants(
                     1,
                     PARAMS,
@@ -534,6 +426,5 @@ mod tests {
         use windows::core::s;
         crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).expect("vertex shader");
         crate::host::compile(SOURCE, s!("flat"), s!("ps_5_1")).expect("flat pixel shader");
-        crate::host::compile(SOURCE, s!("eye"), s!("ps_5_1")).expect("eye pixel shader");
     }
 }

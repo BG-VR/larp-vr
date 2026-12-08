@@ -273,6 +273,7 @@ fn the_eyes_see_the_picture_from_where_they_are() {
         hud_apart: false,
         has_ui: false,
         whole_hud: false,
+        nearest: 0.0,
         crosshair: None,
     };
     let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -403,6 +404,7 @@ fn what_was_seen_fills_where_the_picture_does_not_reach() {
         hud_apart: false,
         has_ui: false,
         whole_hud: false,
+        nearest: 0.0,
         crosshair: None,
     };
     let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -503,6 +505,7 @@ fn an_overlay_leaves_what_its_picture_does_not_truly_show() {
         hud_apart: false,
         has_ui: false,
         whole_hud: false,
+        nearest: 0.0,
         crosshair: None,
     };
     // An eye half a metre right of the camera: the near red moves left
@@ -627,6 +630,7 @@ fn a_floor_seen_from_beside_the_camera_has_no_seams() {
         hud_apart: false,
         has_ui: false,
         whole_hud: false,
+        nearest: 0.0,
         crosshair: None,
     };
     let origin = [0.032f32, 0.01, 0.01];
@@ -761,6 +765,7 @@ fn the_gap_beside_a_near_post_shows_what_is_behind_it() {
         hud_apart: false,
         has_ui: false,
         whole_hud: false,
+        nearest: 0.0,
         crosshair: None,
     };
     let mut view = View::new(&g.device, &g.queue, format).unwrap();
@@ -858,6 +863,7 @@ fn far_edges_against_the_sky_stay_where_they_are() {
         hud_apart: false,
         has_ui: false,
         whole_hud: false,
+        nearest: 0.0,
         crosshair: None,
     };
     let mut view = View::new(&g.device, &g.queue, format).unwrap();
@@ -960,6 +966,7 @@ fn the_distances_follow_the_pictures_edges() {
         hud_apart: false,
         has_ui: false,
         whole_hud: false,
+        nearest: 0.0,
         crosshair: None,
     };
     let mut view = View::new(&g.device, &g.queue, format).unwrap();
@@ -1071,6 +1078,7 @@ fn panel_and_scene_aimed(
         hud_apart: true,
         has_ui: false,
         whole_hud: false,
+        nearest: 0.0,
         crosshair,
     };
     let eye = Eye {
@@ -1224,12 +1232,32 @@ type Strips<'a> = (u64, &'a [(u32, u32, f32, [f32; 4])]);
 /// `half` to the camera's right: the last one's middle row, as [`what`]
 /// tells each pixel.
 fn pictures_seen(pictures: &[Strips], fill: f32, half: f32) -> Option<String> {
+    let (w, h) = (2048u32, 64u32);
+    let src_tan = [1.0f32, h as f32 / w as f32];
+    let eye = Eye {
+        rect: [0, 0, w, h],
+        tan: [-src_tan[0], src_tan[0], src_tan[1], -src_tan[1]],
+        rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        origin: [half, 0.0, 0.0],
+        overlay: false,
+    };
+    strips_seen(pictures, |c| c.fill = fill, eye)
+}
+
+/// [`pictures_seen`]'s pictures, with the draw's constants as `tune` makes
+/// them, seen by `eye`.
+fn strips_seen(pictures: &[Strips], tune: impl Fn(&mut Common), eye: Eye) -> Option<String> {
+    Some(strips_row(pictures, tune, eye)?.into_iter().map(what).collect())
+}
+
+/// [`strips_seen`]'s middle row, each pixel as it is.
+fn strips_row(pictures: &[Strips], tune: impl Fn(&mut Common), eye: Eye) -> Option<Vec<[u8; 4]>> {
     let g = gpu()?;
     let (w, h) = (2048u32, 64u32);
     let format = DXGI_FORMAT_R8G8B8A8_UNORM;
     let near = 0.05f32;
     let src_tan = [1.0f32, h as f32 / w as f32];
-    let common = Common {
+    let mut common = Common {
         mode: 0,
         paper_white: 200.0,
         use_bare: false,
@@ -1241,22 +1269,17 @@ fn pictures_seen(pictures: &[Strips], fill: f32, half: f32) -> Option<String> {
         hud_z: 2.5,
         src_tan,
         axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-        fill,
+        fill: 0.0,
         picture: [w as f32, h as f32],
         hud_apart: false,
         has_ui: false,
         whole_hud: false,
+        nearest: 0.0,
         crosshair: None,
     };
+    tune(&mut common);
     let mut view = View::new(&g.device, &g.queue, format).unwrap();
     let out = committed(&g.device, (w, h), format).unwrap();
-    let eye = Eye {
-        rect: [0, 0, w, h],
-        tan: [-src_tan[0], src_tan[0], src_tan[1], -src_tan[1]],
-        rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-        origin: [half, 0.0, 0.0],
-        overlay: false,
-    };
     for &(serial, strips) in pictures {
         let picture_texture = committed(&g.device, (w, h), format).unwrap();
         let depth_texture = committed(&g.device, (w, h), DXGI_FORMAT_R32_FLOAT).unwrap();
@@ -1280,7 +1303,7 @@ fn pictures_seen(pictures: &[Strips], fill: f32, half: f32) -> Option<String> {
         view.idle();
     }
     let pixels = read_sized(&g, &out, w, h, format);
-    Some((0..w).map(|x| what(pixels[((h / 2) * w + x) as usize])).collect())
+    Some((0..w).map(|x| pixels[((h / 2) * w + x) as usize]).collect())
 }
 
 /// [`pictures_seen`] of one picture: a wall 10 m away, red on its left half
@@ -1371,4 +1394,100 @@ fn the_near_things_colour_beside_its_edge_leaves_no_line_past_the_gap() {
     // (Short of the picture's right edge, past which the eye sees nothing.)
     let black = seen[..2000].chars().filter(|&c| c == 'k').count();
     assert!(black <= 101, "the post {black} px wide, not 100: {}", &seen[post - 120..post + 10]);
+}
+
+/// `screen` in 3D, drawn as `immersive` is: each eye a camera beside the
+/// picture's with its view moved across, so that a point `z` away stands
+/// `a / z - b` pixels to the side (left eye: to the right), and none more
+/// than 6% of the width in front. A post 2 m away (convergence 5 m) keeps
+/// its width at its place, the gap it opens beside it is the wall's, and a
+/// nearer post goes no farther in front than the limit.
+#[test]
+#[ignore = "requires a D3D12 GPU"]
+fn the_screens_eyes_move_points_by_their_depth_and_keep_edges() {
+    const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+    const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+    let width = 2048.0f32;
+    let convergence = 5.0;
+    let (a, b, most) = super::super::screen_shifts(width, 1.0, convergence);
+    let nearest = a / (most + b);
+    let strips = [
+        (0u32, 1024u32, 10.0f32, RED),
+        (1024, 1024, 10.0, GREEN),
+        (600, 100, 2.0, BLUE),
+        (1400, 60, 0.4, BLACK),
+    ];
+    for sign in [1.0f32, -1.0] {
+        let tan = [1.0f32, 64.0 / width];
+        let (x, moved) = super::super::screen_eye(sign, a, b, width, tan[0]);
+        let eye = Eye {
+            rect: [0, 0, 2048, 64],
+            tan: [-tan[0] + moved, tan[0] + moved, tan[1], -tan[1]],
+            rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            origin: [x, 0.0, 0.0],
+            overlay: false,
+        };
+        let Some(seen) = strips_seen(
+            &[(1, &strips)],
+            |c| {
+                c.hud_z = convergence;
+                c.nearest = nearest;
+            },
+            eye,
+        ) else {
+            return;
+        };
+        let shift = |z: f32| sign * (a / z.max(nearest) - b);
+        // The post 2 m away: 100 px, where its shift puts it.
+        let at = 600.0 + shift(2.0);
+        let blue = seen.chars().filter(|&c| c == 'b').count();
+        let first = seen.find('b').map(|i| i as f32 - at);
+        assert_eq!(blue, 100, "eye {sign}: {}", &seen[500..800]);
+        assert!(first.is_some_and(|f| f.abs() <= 0.5), "eye {sign}: post {first:?} px off: {}", &seen[500..800]);
+        // Beside it, the gap it opens: the wall, red (no blue stretched
+        // into it).
+        let wall = 600.0 + shift(10.0);
+        let gap = if sign > 0.0 { (wall as usize + 2, at as usize - 1) } else { ((at + 100.0) as usize + 1, (wall + 100.0) as usize - 2) };
+        assert!(seen[gap.0..gap.1].chars().all(|c| c == 'r'), "eye {sign}, the gap: {}", &seen[500..800]);
+        // The post 0.4 m away no farther in front than the limit.
+        let at = 1400.0 + shift(0.4);
+        assert!((at - 1400.0).abs() <= most + 0.5);
+        let first = seen[1200..].find('k').map(|i| (1200 + i) as f32 - at);
+        assert!(first.is_some_and(|f| f.abs() <= 0.5), "eye {sign}: near post {first:?} px off: {}", &seen[1200..1700]);
+    }
+}
+
+/// Far things against what is farther behind them (a post 100 m away
+/// before a wall at 200 m): the eye sees them barely apart (a tenth of a
+/// pixel), so their edges are drawn as smoothly as the picture has them,
+/// moved a fraction of a pixel and blended between its pixels, not held to
+/// whole pixels (jagged), nor filled from beside them.
+#[test]
+#[ignore = "requires a D3D12 GPU"]
+fn far_edges_stay_as_smooth_as_the_picture() {
+    const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+    let strips = [(0u32, 2048u32, 200.0f32, RED), (1000, 100, 100.0, BLUE)];
+    let (w, h) = (2048.0f32, 64.0f32);
+    let tan = [1.0f32, h / w];
+    // Each eye a little to the side, and leaning: its points moved by
+    // about a quarter of a pixel.
+    for x in [0.0224f32, -0.0224, 0.05] {
+        let eye = Eye {
+            rect: [0, 0, 2048, 64],
+            tan: [-tan[0], tan[0], tan[1], -tan[1]],
+            rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            origin: [x, 0.0, 0.0],
+            overlay: false,
+        };
+        let Some(row) = strips_row(&[(1, &strips)], |_| {}, eye) else { return };
+        // Each edge: one pixel part red and part blue, as the picture's
+        // pixels blended a fraction of a pixel off them.
+        for edge in [1000usize, 1100] {
+            let around: Vec<[u8; 4]> = row[edge - 3..edge + 3].to_vec();
+            // (Light as it is, not encoded: a tenth of the way to blue is
+            // a few hundredths of its light.)
+            let blended = around.iter().filter(|p| p[0] > 0 && p[2] > 0).count();
+            assert_eq!(blended, 1, "eye at {x}, edge at {edge}: {around:?}");
+        }
+    }
 }
