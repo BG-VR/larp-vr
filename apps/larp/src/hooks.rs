@@ -1893,6 +1893,9 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
     if larp_hle::vr::sixdof::wanted() {
         camera_apply_hook(blake3_hex, base);
     }
+    if larp_hle::vr::sixdof::pairs_wanted() {
+        game_timer_hook(blake3_hex, base);
+    }
     if larp_hle::vr::aim::wanted() {
         shot_vector_hook(blake3_hex, base);
         gun_attach_hook(blake3_hex, base);
@@ -2212,6 +2215,97 @@ fn camera_apply_hook(blake3_hex: &str, base: usize) {
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, camera_applied as *const () as usize, &CAMERA_APPLY) } {
         Ok(()) => tracing::debug!("hook: camera_apply at title+{:#x} (VR immersive 6DoF)", f.rva),
         Err(e) => println!("vr             6DoF from the picture only: camera_apply at title+{:#x} not placed: {e}", f.rva),
+    }
+}
+
+/// The game's clock update as it was.
+static TIMER_UPDATE: AtomicUsize = AtomicUsize::new(0);
+/// Where the clocks keep their last count (`i64`), and the address of the
+/// counter function's address.
+static TIMER_LAST: AtomicUsize = AtomicUsize::new(0);
+static TIMER_COUNTER: AtomicUsize = AtomicUsize::new(0);
+/// Our copy of the clocks' longest step (`f32`, read by the time set
+/// update in place of the title's constant), and the title's value.
+static LONGEST_STEP: AtomicUsize = AtomicUsize::new(0);
+static LONGEST_STEP_OWN: AtomicU32 = AtomicU32::new(0);
+
+/// The game's clocks for a new frame, on its thread: in VR pairs, every
+/// second frame is held still (`larp_hle::vr::sixdof::frame_begun`).
+extern "system" fn timer_updated() {
+    // SAFETY: what the detour stored before this could be reached.
+    let original: extern "system" fn() = unsafe { std::mem::transmute(TIMER_UPDATE.load(Ordering::Acquire)) };
+    let last_at = TIMER_LAST.load(Ordering::Relaxed);
+    let counter_at = TIMER_COUNTER.load(Ordering::Relaxed);
+    if last_at != 0 && counter_at != 0 {
+        // SAFETY: the title's counter function (it writes an `i64` at its
+        // argument), read from its pointer in `.data`, and the clocks' last
+        // count there, which only this thread writes, in `original`.
+        unsafe {
+            let counter: extern "system" fn(*mut i64) -> i32 =
+                std::mem::transmute((counter_at as *const usize).read_volatile());
+            let mut now = 0i64;
+            counter(&mut now);
+            let last = (last_at as *const i64).read_volatile();
+            if let Some(count) = larp_hle::vr::sixdof::frame_begun(last, now) {
+                (last_at as *mut i64).write_volatile(count);
+            }
+        }
+    }
+    let step_at = LONGEST_STEP.load(Ordering::Relaxed);
+    if step_at != 0 {
+        let own = f32::from_bits(LONGEST_STEP_OWN.load(Ordering::Relaxed));
+        // SAFETY: our `f32`, which the title reads on this thread only.
+        unsafe { (step_at as *mut f32).write_volatile(larp_hle::vr::sixdof::longest_step(own)) };
+    }
+    original();
+}
+
+fn game_timer_hook(blake3_hex: &str, base: usize) {
+    let Some(t) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.game_timer) else {
+        println!("vr             eyes not in pairs: no game timer for this build");
+        return;
+    };
+    // The longest step from a copy of ours, so a step can cover two frames.
+    let load = base + t.longest_step_load;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`: 8 bytes of its code, and the constant they load.
+    let (old, own) = unsafe {
+        let old = (load as *const [u8; 8]).read_unaligned();
+        let d = i32::from_le_bytes(old[4..].try_into().unwrap());
+        let own = ((load as isize + 8 + d as isize) as *const f32).read_unaligned();
+        (old, own)
+    };
+    if old[..4] != [0xC5, 0xFA, 0x10, 0x1D] || !(own > 0.0 && own < 1.0) {
+        println!("vr             eyes not in pairs: the clocks' longest step at title+{:#x} is other code", t.longest_step_load);
+        return;
+    }
+    let Ok(ours) = larp_loader::near_data(load, 4) else {
+        println!("vr             eyes not in pairs: no room near title+{:#x}", t.longest_step_load);
+        return;
+    };
+    let Ok(d) = i32::try_from(ours as i64 - (load as i64 + 8)) else {
+        println!("vr             eyes not in pairs: no room near title+{:#x}", t.longest_step_load);
+        return;
+    };
+    // SAFETY: our 4 writable bytes.
+    unsafe { (ours as *mut f32).write(own) };
+    let mut new = old;
+    new[4..].copy_from_slice(&d.to_le_bytes());
+    // SAFETY: the instruction compared above, aimed at our copy; no title
+    // code runs yet.
+    if let Err(e) = unsafe { larp_loader::patch(load, &old, &new) } {
+        println!("vr             eyes not in pairs: title+{:#x} not patched: {e}", t.longest_step_load);
+        return;
+    }
+    LONGEST_STEP_OWN.store(own.to_bits(), Ordering::Relaxed);
+    LONGEST_STEP.store(ours, Ordering::Relaxed);
+    TIMER_LAST.store(base + t.last_count, Ordering::Relaxed);
+    TIMER_COUNTER.store(base + t.counter, Ordering::Relaxed);
+    let f = t.update;
+    // SAFETY: as for `viewport_perspective`.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, timer_updated as *const () as usize, &TIMER_UPDATE) } {
+        Ok(()) => tracing::info!("hook: game clocks at title+{:#x} (VR eyes in pairs)", f.rva),
+        Err(e) => println!("vr             eyes not in pairs: game clocks at title+{:#x} not placed: {e}", f.rva),
     }
 }
 

@@ -132,6 +132,77 @@ pub(super) fn alternating() -> bool {
     super::settings().stereo != super::Stereo::Depth && super::settings().three_d && super::immersive_shown()
 }
 
+/// The eyes in pairs (`LARP_VR_STEREO=pairs`): the game's clocks are held
+/// still for every second frame, which is drawn for the right eye, so it
+/// shows the world as the frame before it (drawn for the left) did; the
+/// time held is given to the frame after.
+struct Pairs {
+    /// The frame begun now is held still (the right eye's).
+    held: bool,
+    /// The clocks' last count before the held frame, given back after it.
+    kept: Option<i64>,
+    /// For the log: frames begun, and cameras given in frames moving and
+    /// held still.
+    frames: u64,
+    cameras: [u64; 2],
+    logged: Option<Instant>,
+}
+
+static PAIRS: Mutex<Pairs> = Mutex::new(Pairs {
+    held: false,
+    kept: None,
+    frames: 0,
+    cameras: [0; 2],
+    logged: None,
+});
+
+/// Whether the title draws the eyes in pairs now.
+pub(super) fn pairing() -> bool {
+    super::settings().stereo == super::Stereo::Pairs && alternating()
+}
+
+/// Whether the hook on the game's clocks is wanted.
+pub fn pairs_wanted() -> bool {
+    super::enabled() && super::settings().stereo == super::Stereo::Pairs && super::settings().three_d
+}
+
+/// At the start of the game's frame, on its thread, before its clocks are
+/// stepped from their last count `last` (`now`: the counter's now): the
+/// count to keep as their last instead, if any. A held frame gets `now`
+/// (no time passes in it); the frame after gets the count before it back
+/// (its step covers both).
+pub fn frame_begun(last: i64, now: i64) -> Option<i64> {
+    let mut p = held(&PAIRS);
+    p.frames += 1;
+    let hold = pairing() && !p.held;
+    p.held = hold;
+    let given = if hold {
+        p.kept = Some(last);
+        Some(now)
+    } else {
+        p.kept.take()
+    };
+    let due = p.logged.is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
+    if due && pairing() {
+        tracing::info!(
+            frames = p.frames,
+            cameras_moving = p.cameras[0],
+            cameras_held = p.cameras[1],
+            "VR: eyes drawn in pairs, the world held still for the right eye's (LARP_VR_STEREO=pairs)"
+        );
+        p.frames = 0;
+        p.cameras = [0; 2];
+        p.logged = Some(Instant::now());
+    }
+    given
+}
+
+/// The longest step the game's clocks take (seconds), `own` when not in
+/// pairs: a step then covers two frames.
+pub fn longest_step(own: f32) -> f32 {
+    if pairing() { own.max(0.2) } else { own }
+}
+
 /// Whether the head's place moves the title's camera now.
 fn placing() -> bool {
     super::settings().six_dof == SixDof::Camera && !super::testing(super::Test::Camera) && super::immersive_shown()
@@ -152,6 +223,13 @@ pub fn wanted() -> bool {
 /// The eye for a camera given now: the other one than last time, unless the
 /// last was a moment ago (the same frame's camera made again).
 fn next_eye() -> usize {
+    if pairing() {
+        // The frame's: the right eye's while the world is held still.
+        let mut p = held(&PAIRS);
+        let eye = usize::from(p.held);
+        p.cameras[eye] += 1;
+        return eye;
+    }
     let mut next = held(&NEXT_EYE);
     let now = Instant::now();
     let eye = match next.1 {

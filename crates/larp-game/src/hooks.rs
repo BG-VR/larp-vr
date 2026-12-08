@@ -1356,6 +1356,10 @@ pub struct Hooks {
     /// for the viewport, and the hair is drawn from it apart from the
     /// viewport's camera (`larp_hle::vr::sixdof` moves it too).
     pub camera_frame: Option<usize>,
+    /// The game's clocks, for VR `immersive` stereo in pairs
+    /// (`larp_hle::vr::sixdof`: every second frame is drawn with the world
+    /// held still, for the other eye).
+    pub game_timer: Option<GameTimer>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2120,7 +2124,32 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    game_timer: Some(GameTimer {
+        // push rsi; push rdi; push rbx; sub rsp, 70h.
+        update: Function { rva: 0x222_64D0, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x70], rip_relative: &[] },
+        last_count: 0x744_6270,
+        counter: 0x679_3550,
+        // vmovss xmm3, [rip + d] (the 1/15 s at title+0x6159EC0).
+        longest_step_load: 0x222_6045,
+    }),
 }];
+
+/// The game's clocks. `update()` (title+0x22264D0), once a frame on the
+/// game's thread, reads the counter (`counter`: the address of a function
+/// that writes its count, an `i64`, at its argument), takes the time since
+/// the count it kept at `last_count` (and keeps the new one there), and
+/// steps each clock by it (title+0x2226040: the game's, at title+0xABBEF40,
+/// and the others), times the smallest of the time scales at
+/// title+0x6DD88F0 (seven `f32`), each step kept between 1/3000 s and the
+/// longest, 1/15 s, which `longest_step_load` (8 bytes, its displacement at
+/// +4) loads from the constants.
+#[derive(Debug, Clone, Copy)]
+pub struct GameTimer {
+    pub update: Function,
+    pub last_count: usize,
+    pub counter: usize,
+    pub longest_step_load: usize,
+}
 
 /// The title's first-person view, which no control of its reaches
 /// (`larp_hle::firstperson`). Seen working in this build on foot and in a

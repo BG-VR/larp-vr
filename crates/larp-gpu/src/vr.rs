@@ -231,6 +231,10 @@ pub(crate) enum Stereo {
     Alternate,
     /// Both from each frame and its depth (`depth`).
     Depth,
+    /// The title draws them in turn, the world held still for the right
+    /// eye's frame so the two show the same moment, and both are shown
+    /// together once the right's is there (`pairs`, experimental).
+    Pairs,
 }
 
 /// The settings, from the environment.
@@ -338,7 +342,7 @@ fn settings() -> &'static Settings {
             _ => Mode::Screen,
         };
         let six_dof = sixdof::parse(std::env::var("LARP_VR_6DOF").ok().as_deref());
-        let settings = Settings {
+        let mut settings = Settings {
             mode,
             distance: number("LARP_VR_DISTANCE", 3.0, 0.5, 50.0),
             width: number("LARP_VR_SCREEN_WIDTH", 4.0, 0.25, 100.0),
@@ -375,6 +379,7 @@ fn settings() -> &'static Settings {
             {
                 Ok("depth" | "dibr") => Stereo::Depth,
                 Ok("alternate") => Stereo::Alternate,
+                Ok("pairs" | "pair") => Stereo::Pairs,
                 _ => Stereo::Hybrid,
             },
             fill: switch("LARP_VR_FILL", true),
@@ -383,6 +388,10 @@ fn settings() -> &'static Settings {
             predict: motion::parse(std::env::var("LARP_VR_PREDICT").ok().as_deref()),
             predict_max: number("LARP_VR_PREDICT_MAX", 0.1, 0.0, 0.25),
         };
+        if settings.stereo == Stereo::Pairs {
+            // The held frames would read as the camera stopping and going.
+            settings.predict = motion::Predict::Off;
+        }
         if enabled() {
             tracing::info!(
                 mode = ?settings.mode,
@@ -934,6 +943,9 @@ static COPIES: Mutex<Option<Copies>> = Mutex::new(None);
 static PUBLISHED: Mutex<Option<Picture>> = Mutex::new(None);
 /// Each eye's last picture, while the title draws them in turn.
 static EYE_PICTURES: Mutex<[Option<Picture>; 2]> = Mutex::new([None, None]);
+/// In pairs (`LARP_VR_STEREO=pairs`): the left eye's picture, until the
+/// right eye's of the same moment is there.
+static PAIR_LEFT: Mutex<Option<Picture>> = Mutex::new(None);
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// Where the colour without the interface comes from at a present.
@@ -1276,7 +1288,20 @@ pub(crate) fn published() {
     if let Some(mut picture) = staged {
         picture.serial = SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(eye) = picture.frame.and_then(|f| f.eye) {
-            held(&EYE_PICTURES)[eye.min(1)] = Some(picture.clone());
+            if sixdof::pairing() {
+                // Both eyes of a moment at once: the left kept until the
+                // right's comes (the next picture or so).
+                let mut left = held(&PAIR_LEFT);
+                if eye == 0 {
+                    *left = Some(picture.clone());
+                } else if let Some(l) = left.take()
+                    && picture.serial.saturating_sub(l.serial) <= 2
+                {
+                    *held(&EYE_PICTURES) = [Some(l), Some(picture.clone())];
+                }
+            } else {
+                held(&EYE_PICTURES)[eye.min(1)] = Some(picture.clone());
+            }
         }
         *held(&PUBLISHED) = Some(picture);
     }
