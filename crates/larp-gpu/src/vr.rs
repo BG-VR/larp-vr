@@ -222,14 +222,14 @@ pub(crate) enum Stereo {
     /// The title draws them in turn (as `alternate`), and each eye shows
     /// the newest frame, whichever eye it was drawn for, made over for its
     /// place from its depth, over its own last frame, which shows what the
-    /// newest does not (`hybrid`, the default): every eye new at every
-    /// frame, nothing guessed.
+    /// newest does not (`hybrid`): every eye new at every frame, nothing
+    /// guessed.
     Hybrid,
     /// The title draws them in turn: its camera moved to the left eye for
     /// one frame and to the right for the next, each eye showing its own
     /// (`alternate`).
     Alternate,
-    /// Both from each frame and its depth (`depth`).
+    /// Both from each frame and its depth (`depth`, the default).
     Depth,
     /// The title draws them in turn, the world held still for the right
     /// eye's frame so the two show the same moment, and both are shown
@@ -377,10 +377,10 @@ fn settings() -> &'static Settings {
                 .map(|v| v.trim().to_ascii_lowercase())
                 .as_deref()
             {
-                Ok("depth" | "dibr") => Stereo::Depth,
+                Ok("hybrid") => Stereo::Hybrid,
                 Ok("alternate") => Stereo::Alternate,
                 Ok("pairs" | "pair") => Stereo::Pairs,
-                _ => Stereo::Hybrid,
+                _ => Stereo::Depth,
             },
             fill: switch("LARP_VR_FILL", true),
             fill_dim: number("LARP_VR_FILL_DIM", 0.6, 0.0, 1.0),
