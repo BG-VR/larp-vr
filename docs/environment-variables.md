@@ -115,7 +115,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_VR_HUD_DISTANCE` | metres, `0.5..50` | `1.5` | `immersive` mode: how far away the HUD floats. |
 | `LARP_VR_HUD_WIDTH` | metres, `0.2..20` | `1.3` | `immersive` mode, panel: its width. |
 | `LARP_VR_HUD_HEIGHT` | metres, `-2..2` | `-0.1` | `immersive` mode, panel: up (+) or down (-) from eye level. |
-| `LARP_VR_HEAD_LOOK` | `0`, `1` | `1` | `immersive` mode: your head turns the game's camera (heading and pitch, one to one). `0` keeps the camera on the stick / mouse only. |
+| `LARP_VR_HEAD_LOOK` | `0`, `1` | `1` | `immersive` mode: your head turns the game's camera (heading and pitch, one to one; in a vehicle, relative to it). `0` keeps the camera on the stick / mouse only. |
 | `LARP_VR_FOV` | `auto`, `game`, degrees `40..140` | `auto` | `immersive` mode: the game camera's own vertical field of view, widened to the headset's (`auto`, plus 10 degrees) or to these degrees, while `immersive` is shown (build 1.0.2.1). `game` keeps the game's. |
 | `LARP_VR_6DOF` | `1`, `picture`, `0` | `1` | `immersive` mode: head position (leaning, ducking) moves the game's own camera (`1`, build 1.0.2.1) or the view rebuilt from the picture (`picture`). |
 | `LARP_VR_6DOF_LIMIT` | metres, `0.05..2` | `1` / `0.5` | `immersive` mode: how far from the last recentre head position counts (default `1` with the camera, `0.5` from the picture). |

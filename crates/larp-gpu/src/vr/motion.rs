@@ -90,6 +90,12 @@ pub(crate) fn riding_from(riding: fn() -> bool) {
     let _ = RIDING.set(riding);
 }
 
+/// Whether the player is in a vehicle (as the seat is read; no other
+/// effect).
+pub(crate) fn in_vehicle() -> bool {
+    RIDING.get().is_some_and(|f| f())
+}
+
 /// Whether the camera's motion is to be left alone: in a vehicle. Your own
 /// vehicle moves with the camera, so drawn from a camera moved on it slides
 /// back and snaps forward at every frame of the title (over a metre at

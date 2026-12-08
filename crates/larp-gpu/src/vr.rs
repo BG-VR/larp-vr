@@ -843,7 +843,10 @@ pub(crate) fn dispatched(
         fov,
         head: frame_head,
         head_live,
-        title_pitch: camera.and(head::title_pitch()),
+        // Against the horizon, as the head's is on foot; in a vehicle its
+        // camera pitches with it (a plane climbing) and the head with the
+        // seat: the camera's pitch is the head's it was turned to.
+        title_pitch: camera.and(head::title_pitch()).filter(|_| !motion::in_vehicle()),
         axes: frame_axes,
         applied,
         eye,

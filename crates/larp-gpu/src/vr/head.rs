@@ -9,7 +9,8 @@
 //! is handed over as a difference only; pitch also, with a slow pull of the
 //! title's own pitch (read from its camera at each upscaler dispatch)
 //! towards the head's, so that a pitch the title clamped, or a stick that
-//! moved it, does not leave the two apart for good.
+//! moved it, does not leave the two apart for good. In a vehicle the head
+//! turns with the seat (a plane's climb pitches its camera): deltas only.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -213,9 +214,12 @@ pub(crate) fn take_look(block: usize) -> Option<(f32, f32)> {
     let mut pitch = look.pitch - look.given_pitch;
     look.given_heading = look.heading;
     look.given_pitch = look.pitch;
-    // The slow pull towards the head's pitch, past a few degrees apart.
+    // The slow pull towards the head's pitch, past a few degrees apart. Not
+    // in a vehicle: its camera pitches with it (a plane climbing), the head
+    // with the seat, and the title's pitch against the horizon is not what
+    // the head's is to match.
     let title = f32::from_bits(TITLE_PITCH.load(Ordering::Relaxed));
-    if title.is_finite() {
+    if title.is_finite() && !super::motion::in_vehicle() {
         let apart = look.pitch - f64::from(title);
         if apart.abs() > 3f64.to_radians() {
             pitch += apart * 0.05;
