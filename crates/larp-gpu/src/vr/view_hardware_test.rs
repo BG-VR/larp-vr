@@ -272,6 +272,7 @@ fn the_eyes_see_the_picture_from_where_they_are() {
         picture: [W as f32, H as f32],
         hud_apart: false,
         has_ui: false,
+        whole_hud: false,
         crosshair: None,
     };
     let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -401,6 +402,7 @@ fn what_was_seen_fills_where_the_picture_does_not_reach() {
         picture: [W as f32, H as f32],
         hud_apart: false,
         has_ui: false,
+        whole_hud: false,
         crosshair: None,
     };
     let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -500,6 +502,7 @@ fn an_overlay_leaves_what_its_picture_does_not_truly_show() {
         picture: [W as f32, H as f32],
         hud_apart: false,
         has_ui: false,
+        whole_hud: false,
         crosshair: None,
     };
     // An eye half a metre right of the camera: the near red moves left
@@ -621,6 +624,7 @@ fn a_floor_seen_from_beside_the_camera_has_no_seams() {
         picture: [PW as f32, PH as f32],
         hud_apart: false,
         has_ui: false,
+        whole_hud: false,
         crosshair: None,
     };
     let origin = [0.032f32, 0.01, 0.01];
@@ -754,6 +758,7 @@ fn the_gap_beside_a_near_post_shows_what_is_behind_it() {
         picture: [W as f32, H as f32],
         hud_apart: false,
         has_ui: false,
+        whole_hud: false,
         crosshair: None,
     };
     let mut view = View::new(&g.device, &g.queue, format).unwrap();
@@ -850,6 +855,7 @@ fn far_edges_against_the_sky_stay_where_they_are() {
         picture: [W as f32, H as f32],
         hud_apart: false,
         has_ui: false,
+        whole_hud: false,
         crosshair: None,
     };
     let mut view = View::new(&g.device, &g.queue, format).unwrap();
@@ -951,6 +957,7 @@ fn the_distances_follow_the_pictures_edges() {
         picture: [W as f32, H as f32],
         hud_apart: false,
         has_ui: false,
+        whole_hud: false,
         crosshair: None,
     };
     let mut view = View::new(&g.device, &g.queue, format).unwrap();
@@ -1061,6 +1068,7 @@ fn panel_and_scene_aimed(
         picture: [W as f32, H as f32],
         hud_apart: true,
         has_ui: false,
+        whole_hud: false,
         crosshair,
     };
     let eye = Eye {

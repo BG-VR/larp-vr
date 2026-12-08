@@ -387,6 +387,11 @@ pub unsafe fn install(base: usize) {
     };
     AFTER.store(stub, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
+    if head {
+        // VR immersive: the title's full-screen select overlay on the
+        // interface panel whole.
+        larp_gpu::vr::whole_interface_from(is_radial_wheel_active);
+    }
     // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => tracing::info!(

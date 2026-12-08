@@ -80,6 +80,9 @@ cbuffer Params : register(b0) {
 // surface it marks.
 #define HUD_APART ((FLAGS & 1u) != 0u)
 #define HAS_UI ((FLAGS & 2u) != 0u)
+// The title shows an interface over the whole picture that the coverage
+// may not tell: all of it on the panel, as for a menu.
+#define WHOLE_HUD ((FLAGS & 4u) != 0u)
 // The right controller's ray in the camera's space (its place, scaled
 // metres; its direction), while it steers the title's aim: the crosshair
 // (the interface in a small square at the picture's middle) is moved to
@@ -169,10 +172,10 @@ float4 hud_at(float2 uv) {
 bool panel_region(float2 uv) {
     return uv.x < 0.2 || uv.x > 0.8 || uv.y < 0.15 || uv.y > 0.85;
 }
-// A menu (pause menu, map, weapon wheel): the interface covers much of the
+// A menu (pause menu, map): the interface covers much of the
 // picture's middle; all of it goes to the panel then.
 bool menu() {
-    return cover.Load(int3(0, 0, 0)).x > 0.3;
+    return WHOLE_HUD || cover.Load(int3(0, 0, 0)).x > 0.3;
 }
 bool on_panel(float2 uv) {
     return HUD_APART && (panel_region(uv) || menu());
@@ -610,6 +613,9 @@ pub(crate) struct Common {
     pub hud_apart: bool,
     /// The picture has the interface alone (set by [`View::draw`]).
     pub has_ui: bool,
+    /// The title shows an interface over the whole picture that the
+    /// coverage may not tell: all of it on the panel.
+    pub whole_hud: bool,
     /// The right controller's ray in the camera's space (its place, scaled
     /// metres, and direction), while it steers the title's aim: the
     /// crosshair is moved to where it meets the picture (with `hud_apart`).
@@ -675,7 +681,7 @@ fn params(c: &Common, eye: Option<&Eye>) -> Params {
     };
     g[11] = [fill, bits(steps), c.picture[0], c.picture[1]];
     g[12] = [
-        bits(u32::from(c.hud_apart) | u32::from(c.has_ui) << 1),
+        bits(u32::from(c.hud_apart) | u32::from(c.has_ui) << 1 | u32::from(c.whole_hud) << 2),
         0.0,
         0.0,
         0.0,
@@ -1305,6 +1311,7 @@ mod tests {
             picture: [3840.0, 2160.0],
             hud_apart: false,
             has_ui: false,
+            whole_hud: false,
             crosshair: None,
         };
         let eye = Eye {

@@ -98,6 +98,15 @@ pub fn camera_on_player_from(on: fn() -> bool) {
 }
 static CAMERA_ON_PLAYER: OnceLock<fn() -> bool> = OnceLock::new();
 
+/// Where `immersive` asks whether the title shows an interface over the
+/// whole picture that its coverage may not tell (one that leaves much of
+/// the scene showing through): all of the interface goes to its panel
+/// then, as for menus. From `larp-hle` (`mousehook`).
+pub fn whole_interface_from(on: fn() -> bool) {
+    let _ = WHOLE_INTERFACE.set(on);
+}
+static WHOLE_INTERFACE: OnceLock<fn() -> bool> = OnceLock::new();
+
 /// Whether VR output was asked for (`LARP_VR=1`).
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1879,6 +1888,7 @@ fn run(
                             picture: [shown.width as f32, shown.height as f32],
                             hud_apart: panel_on && shown.bare.is_some(),
                             has_ui: false,
+                            whole_hud: WHOLE_INTERFACE.get().is_some_and(|f| f()),
                             // The crosshair to where the right controller
                             // points, while it steers the title's aim (with
                             // the interface apart: the crosshair is then
