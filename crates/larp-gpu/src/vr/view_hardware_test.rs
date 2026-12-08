@@ -536,7 +536,9 @@ fn an_overlay_leaves_what_its_picture_does_not_truly_show() {
     // Over another picture the gap keeps what that one shows.
     let over = row(&draw(true), H / 2);
     let kept = over.chars().filter(|&c| c == 'b').count();
-    assert!((4..=10).contains(&kept), "{over}");
+    // (With the red's colour in the green's pixels beside its edge,
+    // `BAND`, which this picture does not truly show either.)
+    assert!((4..=13).contains(&kept), "{over}");
     assert!(over.starts_with("rrrrrrrrrrrrrrrrrrrr"), "{over}");
     // (The last column looks past the picture's edge: kept too.)
     assert!(
@@ -1210,4 +1212,163 @@ fn the_titles_interface_texture_fills_what_the_picture_cannot_show() {
         let p = pixel(&hud, x, y);
         assert!(near(p, want), "panel at {x},{y}: {p:?}, not {want:?}");
     }
+}
+
+/// One picture of [`pictures_seen`]: its number, and rectangles across
+/// its whole height (left, width, distance, colour; later ones over
+/// earlier ones).
+type Strips<'a> = (u64, &'a [(u32, u32, f32, [f32; 4])]);
+
+/// Pictures 2048 pixels across (a real one's width, 64 high), drawn in
+/// turn by one view (with its panorama, `fill`), each seen by an eye
+/// `half` to the camera's right: the last one's middle row, as [`what`]
+/// tells each pixel.
+fn pictures_seen(pictures: &[Strips], fill: f32, half: f32) -> Option<String> {
+    let g = gpu()?;
+    let (w, h) = (2048u32, 64u32);
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let near = 0.05f32;
+    let src_tan = [1.0f32, h as f32 / w as f32];
+    let common = Common {
+        mode: 0,
+        paper_white: 200.0,
+        use_bare: false,
+        hud_threshold: 0.03,
+        render: [w as f32, h as f32],
+        near,
+        far: 1e9,
+        inverted: true,
+        hud_z: 2.5,
+        src_tan,
+        axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        fill,
+        picture: [w as f32, h as f32],
+        hud_apart: false,
+        has_ui: false,
+        whole_hud: false,
+        crosshair: None,
+    };
+    let mut view = View::new(&g.device, &g.queue, format).unwrap();
+    let out = committed(&g.device, (w, h), format).unwrap();
+    let eye = Eye {
+        rect: [0, 0, w, h],
+        tan: [-src_tan[0], src_tan[0], src_tan[1], -src_tan[1]],
+        rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        origin: [half, 0.0, 0.0],
+        overlay: false,
+    };
+    for &(serial, strips) in pictures {
+        let picture_texture = committed(&g.device, (w, h), format).unwrap();
+        let depth_texture = committed(&g.device, (w, h), DXGI_FORMAT_R32_FLOAT).unwrap();
+        let colours: Vec<_> = strips.iter().map(|&(l, n, _, c)| (c, rect(l, 0, l + n, h))).collect();
+        let depths: Vec<_> =
+            strips.iter().map(|&(l, n, z, _)| ([near / z, 0.0, 0.0, 0.0], rect(l, 0, l + n, h))).collect();
+        paint(&g, &picture_texture, format, &colours);
+        paint(&g, &depth_texture, DXGI_FORMAT_R32_FLOAT, &depths);
+        let picture = Picture {
+            texture: picture_texture,
+            width: w,
+            height: h,
+            format,
+            bare: None,
+            interface: None,
+            depth: Some(DepthView { texture: depth_texture, view_format: DXGI_FORMAT_R32_FLOAT }),
+            frame: None,
+            serial,
+        };
+        view.draw(&picture, &common, &out, &[eye], 0, None).unwrap();
+        view.idle();
+    }
+    let pixels = read_sized(&g, &out, w, h, format);
+    Some((0..w).map(|x| what(pixels[((h / 2) * w + x) as usize])).collect())
+}
+
+/// [`pictures_seen`] of one picture: a wall 10 m away, red on its left half
+/// and `right` on its right, with `things` in front.
+fn near_things_seen(right: [f32; 4], things: &[(u32, u32, f32, [f32; 4])], half: f32) -> Option<String> {
+    let mut strips = vec![(0u32, 1024u32, 10.0f32, [1.0, 0.0, 0.0, 1.0]), (1024, 1024, 10.0, right)];
+    strips.extend_from_slice(things);
+    pictures_seen(&[(1, &strips)], 0.0, half)
+}
+
+/// Where an eye `half` to the camera's right sees a point `z` away that the
+/// camera sees at pixel `x` of [`near_things_seen`]'s picture.
+fn parallaxed(x: f32, z: f32, half: f32) -> f32 {
+    x - half / z / 2.0 * 2048.0
+}
+
+const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+
+/// Near things at a real picture's width (a gun or hand a few tenths of a
+/// metre off, thin parts a few pixels wide, against a wall 10 m away), seen
+/// by an eye an eye's half-spacing from the camera: each stays as wide as
+/// it is, moved by its own distance's parallax, its edges where they are.
+#[test]
+#[ignore = "requires a D3D12 GPU"]
+fn thin_near_things_stay_whole_and_in_place() {
+    let things: Vec<(u32, u32, f32, [f32; 4])> =
+        [(300, 2, 0.3), (500, 4, 0.3), (700, 3, 0.5), (900, 8, 0.4), (1200, 2, 0.8), (1500, 40, 0.35)]
+            .iter()
+            .map(|&(l, n, z)| (l, n, z, BLUE))
+            .collect();
+    let half = 0.0224f32;
+    let Some(seen) = near_things_seen([0.0, 1.0, 0.0, 1.0], &things, half) else { return };
+    for &(l, n, z, _) in &things {
+        let at = parallaxed(l as f32, z, half);
+        let lo = (at - 12.0).max(0.0) as usize;
+        let hi = (at + n as f32 + 12.0) as usize;
+        let span = &seen[lo..hi];
+        let blue = span.chars().filter(|&c| c == 'b').count();
+        let first = span.find('b').map(|i| (lo + i) as f32 - at);
+        // As wide as it is, where its parallax puts it (to the nearest
+        // pixel), its edges not blended with the wall beside them.
+        assert_eq!(blue, n as usize, "{n} px at {z} m: {span}");
+        assert!(first.is_some_and(|f| f.abs() <= 0.5), "{n} px at {z} m: starts {first:?} px off: {span}");
+        assert!(!span.contains('?'), "{n} px at {z} m, blended edges: {span}");
+    }
+    let stray = seen.chars().filter(|&c| c == 'b').count();
+    assert_eq!(stray, things.iter().map(|t| t.1 as usize).sum::<usize>(), "blue beyond the things' own: {seen}");
+}
+
+/// A near thing over another a few centimetres behind it (a gun held in a
+/// hand): what each eye sees of the hand beside the gun, which the camera
+/// did not, is not the gun's edge stretched over it; the gun stays its
+/// width, in either eye.
+#[test]
+#[ignore = "requires a D3D12 GPU"]
+fn a_near_thing_over_another_keeps_its_edges() {
+    let things = [(900u32, 400u32, 0.40f32, BLACK), (1050, 100, 0.35, BLUE)];
+    for half in [0.0224f32, -0.0224] {
+        let Some(seen) = near_things_seen([1.0, 0.0, 0.0, 1.0], &things, half) else { return };
+        let blue = seen.chars().filter(|&c| c == 'b').count();
+        let gun = parallaxed(1050.0, 0.35, half);
+        let hand = (parallaxed(900.0, 0.40, half), parallaxed(1300.0, 0.40, half));
+        let span = &seen[(hand.0 - 4.0) as usize..(hand.1 + 4.0) as usize];
+        assert_eq!(blue, 100, "eye at {half}: the gun {blue} px wide, not 100: {span}");
+        let first = seen.find('b').map(|i| i as f32 - gun);
+        assert!(first.is_some_and(|f| f.abs() <= 0.5), "eye at {half}: gun {first:?} px off: {span}");
+        let inside = &seen[hand.0.ceil() as usize + 1..hand.1.floor() as usize - 1];
+        assert!(inside.chars().all(|c| c == 'k' || c == 'b'), "eye at {half}, over the hand: {span}");
+    }
+}
+
+/// A near thing's edge as a title draws it: the far surface's pixels
+/// just beside it carry some of its colour (here two, wholly). Where the
+/// eye sees past the edge, they are not left as a line of the near thing's
+/// colour where the gap ends: the gap and they are the far surface's.
+#[test]
+#[ignore = "requires a D3D12 GPU"]
+fn the_near_things_colour_beside_its_edge_leaves_no_line_past_the_gap() {
+    const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+    let half = 0.0224f32;
+    // The post, and two pixels of its colour on the wall right of it.
+    let strips = [(0u32, 2048u32, 10.0f32, GREEN), (1000, 100, 0.5, BLACK), (1100, 2, 10.0, BLACK)];
+    let Some(seen) = pictures_seen(&[(1, &strips)], 0.0, half) else { return };
+    let post = parallaxed(1100.0, 0.5, half).ceil() as usize + 1;
+    let span = &seen[post..post + 80];
+    assert!(span.chars().all(|c| c == 'g'), "right of the post, the wall alone: {span}");
+    // (Short of the picture's right edge, past which the eye sees nothing.)
+    let black = seen[..2000].chars().filter(|&c| c == 'k').count();
+    assert!(black <= 101, "the post {black} px wide, not 100: {}", &seen[post - 120..post + 10]);
 }

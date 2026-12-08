@@ -8,19 +8,23 @@
 //!   the interface) the interface's own distance, so that it stays flat.
 //! - **Panorama** (once a picture, `LARP_VR_FILL`): the colour without the
 //!   interface written into an equirectangular map of directions in the
-//!   title's world (by the camera's axes), where the picture sees: what the
-//!   eyes look at outside the title's picture is shown from it, dimmed, so
-//!   the headset's whole field of view is filled with what was seen there
-//!   last.
+//!   title's world (by the camera's axes), where the picture sees beyond
+//!   the near things around the player: what the eyes look at outside the
+//!   title's picture is shown from it, dimmed, so the headset's whole field
+//!   of view is filled with what was seen there last.
+//! - **Nearest** (once a picture): a pyramid over the distances, each
+//!   level's pixel the nearest of the 2x2 under it.
 //! - **View** (each eye, each headset frame): a ray from the eye, in the
 //!   frame's camera's space (the eye's place relative to where the camera
-//!   stands, and its turn relative to the camera's), marched in steps of
-//!   inverse distance against the picture's distances: the first step that
-//!   lands behind the surface the picture has there is the point seen,
-//!   refined between that step and the last. Leaning and turning the head
-//!   thus see the picture's points from where the eye is (`LARP_VR_6DOF`);
-//!   what the title's one view hides behind a near object is not there, and
-//!   is filled by the near object stretched over it.
+//!   stands, and its turn relative to the camera's), followed along the
+//!   line it takes through the picture, pixel by pixel where a surface may
+//!   be near it and across whole blocks of the pyramid where none is: the
+//!   pixel where it crosses the surface the picture has there is the point
+//!   seen, exactly, so that near things (the arms, a gun) keep their edges.
+//!   Leaning and turning the head thus see the picture's points from where
+//!   the eye is (`LARP_VR_6DOF`); what the title's one view hides behind a
+//!   near object is not there: it is filled with the far surface beside
+//!   it, softened.
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -28,7 +32,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 
-use super::{Picture, transition};
+use super::{Picture, transition, transition_sub};
 
 const SOURCE: &str = r#"
 Texture2D<float4> full : register(t0);
@@ -43,6 +47,9 @@ Texture2D<float4> ui : register(t6);
 // How much of the picture's middle the interface covers (x), and where the
 // right controller's ray meets the picture (yz; w: 1 if it does).
 Texture2D<float4> cover : register(t7);
+// The pyramid of nearest distances, from its second level (`nearest`); for
+// the pass that makes a level of it, the level before alone.
+Texture2D<float> hiz : register(t8);
 SamplerState smooth : register(s0);
 SamplerState around : register(s1);
 cbuffer Params : register(b0) {
@@ -71,9 +78,10 @@ cbuffer Params : register(b0) {
 // Negative: an overlay over what the eye already shows from another
 // picture (`Eye::overlay`): what this picture does not truly show is left.
 #define OVERLAY (FILL < 0.0)
-#define MARCH_STEPS asuint(g[11].y)
 #define PIC g[11].zw
 #define FLAGS asuint(g[12].x)
+// The level of the pyramid of nearest distances being made (`reduce`).
+#define REDUCE_LEVEL asuint(g[12].y)
 // The interface is drawn apart, on its panel: where the panel shows it
 // (`on_panel`) the scene is the colour without it, and elsewhere (marks
 // on the world, in the picture's middle) it stays on the scene, on the
@@ -305,6 +313,25 @@ float4 coverage(Corner c) : SV_Target {
     return float4(float(n) / 240.0, aim, met);
 }
 
+// Whether the picture's distance `z` is farther than a near surface at
+// `near_z` by more than a step of the same surface could be. Tight near
+// the eyes, where a few centimetres (a gun before the hand holding it) are
+// many pixels of the eyes' parallax.
+bool beyond(float z, float near_z) {
+    return z > near_z * 1.03 + 0.005;
+}
+
+// How many of the far surface's pixels beside a near thing's edge carry
+// some of the near thing's colour (the title's smoothing of edges, and
+// its picture made larger than it drew it): where the eyes see past the
+// edge, they are not shown at the far surface's place (a line of the near
+// thing's colour where the gap ends) but filled as the gap is.
+static const float BAND = 3.0;
+// For the band: a near thing's edge (scaled metres), where the eyes'
+// parallax opens gaps wide enough to see it, against a far surface well
+// behind it (not a steep floor's step).
+static const float NEAR_EDGE = 3.0;
+
 // Prep: the picture's distance at each of its pixels.
 float prep(Corner c) : SV_Target {
     if (USE_BARE != 0u && !HUD_APART) {
@@ -338,7 +365,7 @@ float prep(Corner c) : SV_Target {
     // One surface (the distances close, whatever its texture): blended.
     // Never across a jump, even where the colours are alike, which would
     // make up distances between the two that nothing is at.
-    if (farthest <= nearest * 1.1 + 0.05) {
+    if (!beyond(farthest, nearest)) {
         return lerp(lerp(z[0], z[1], f.x), lerp(z[2], z[3], f.x), f.y);
     }
 
@@ -377,32 +404,22 @@ float2 to_pixel(float3 v) {
     return float2(0.5 + t.x / (2.0 * SRC_TAN.x), 0.5 - t.y / (2.0 * SRC_TAN.y)) * PIC;
 }
 
-// Whether the picture's distance `z` is farther than a near surface at
-// `near_z` by more than a step of the same surface could be.
-bool beyond(float z, float near_z) {
-    return z > near_z * 1.04 + 0.05;
-}
-
-// Where to show, for a ray that met the picture's surface only at a jump
-// in depth (at `uv`, the near surface there `near_z` away, the ray's point
-// `w` along it): what the eye sees there, behind the near thing, the
-// picture never saw. Rather than the near thing's edge stretched over it,
-// the far surface beside the edge, mirrored into the gap: the edge is
-// found back along the line the ray's point takes through the picture (it
-// came from there), and the gap's point as far from the edge on the far
-// side as the ray's hidden point lies under the near thing.
-float2 gap_uv(float3 o, float3 d, float w, float2 uv, float near_z) {
+// What to show for a ray that met the picture's surface only at a jump
+// in depth (at the pixel `px`, the near surface there `near_z` away; `e`
+// the way the ray's point goes through the picture as it goes farther):
+// what the eye sees there, behind the near thing, the picture never saw.
+// Neither the near thing's edge stretched over it nor the far surface
+// mirrored into it (its detail repeated, back to front): the far surface
+// beside the edge, averaged over a stretch past it as long as the ray's
+// hidden point lies under the near thing (and as wide across), so that
+// the gap is the far surface's colours, softer the deeper into it. The
+// edge is found back along the line the ray's point takes through the
+// picture (it came from there).
+float3 gap_fill(float3 o, float3 d, float2 px, float2 e, float near_z) {
+    float3 here = decode(scene_at(px / PIC));
     if (d.z >= -1e-4) {
-        return uv;
+        return here;
     }
-    float2 px = uv * PIC;
-    // The line the ray's point takes in the picture as it goes farther.
-    float2 e = to_pixel(o + d / (0.5 * w)) - px;
-    float len = length(e);
-    if (len < 1e-3) {
-        return uv;
-    }
-    e /= len;
     // Back along it to the far surface.
     float far_z = 0.0;
     float2 edge = px;
@@ -419,27 +436,41 @@ float2 gap_uv(float3 o, float3 d, float w, float2 uv, float near_z) {
         }
     }
     if (far_z <= 0.0) {
-        return uv;
+        return here;
     }
-    // Past the edge's blend of the two, the hidden point's depth into the
-    // near thing mirrored to the far side; just past the edge if that is
-    // not the far surface.
     float2 hidden = to_pixel(o + d * ((far_z + o.z) / -d.z));
     float into = max(dot(hidden - edge, e), 0.0);
-    // Up to 3 pixels past the edge's blend, less for a gap narrower than that.
-    float pad = min(3.0, 1.0 + into);
-    float2 s = edge - e * (into + pad);
-    if (any(s < 0.0) || any(s >= PIC) || !beyond(zmap.Load(int3(int2(s), 0)), near_z)) {
-        s = clamp(edge - e * pad, 0.0, PIC - 1.0);
+    float reach = clamp(into, 1.0, 48.0);
+    float2 across = float2(-e.y, e.x);
+    // Past the edge's band (`BAND`), eight points spread over the stretch;
+    // those on the far surface (not on another near thing, nor past the
+    // picture's edge).
+    float3 sum = float3(0.0, 0.0, 0.0);
+    float n = 0.0;
+    [unroll] for (uint k = 0u; k < 8u; k++) {
+        float along = BAND + 0.5 + reach * (float(k) + 0.5) / 8.0;
+        float side = (frac(float(k) * 0.618034) - 0.5) * reach;
+        float2 q = edge - e * along + across * side;
+        if (all(q >= 0.0) && all(q < PIC) && beyond(zmap.Load(int3(int2(q), 0)), near_z)) {
+            // The colour without the interface (the picture's own where
+            // there is none): a gap is in the scene.
+            sum += decode(bare.SampleLevel(smooth, q / PIC, 0).rgb);
+            n += 1.0;
+        }
     }
-
-    return s / PIC;
+    if (n > 0.0) {
+        return sum / n;
+    }
+    return decode(scene_at(clamp(edge - e * (BAND + 0.5), 0.0, PIC - 1.0) / PIC));
 }
 
 float2 equirect(float3 w) {
     w = normalize(w);
     return float2(atan2(w.y, w.x) / (2.0 * PI) + 0.5, 0.5 - asin(clamp(w.z, -1.0, 1.0)) / PI);
 }
+
+// How far a surface is for the panorama to keep it (scaled metres).
+static const float KEEP_BEYOND = 1.5;
 
 // Panorama: the colour without the interface, where the picture sees.
 float4 panorama(Corner c) : SV_Target {
@@ -450,6 +481,16 @@ float4 panorama(Corner c) : SV_Target {
     float2 uv;
     if (!projected(v, uv) || any(uv < 0.003) || any(uv > 0.997)) {
         discard;
+    }
+    // Not near things (the player's arms, what they hold, the car around
+    // them: they go where the camera goes, and kept in the world's
+    // directions they would smear over the fill), nor beside them.
+    int2 at = int2(uv * RENDER);
+    [unroll] for (uint k = 0u; k < 9u; k++) {
+        int2 t = clamp(at + int2(int(k % 3u) - 1, int(k / 3u) - 1) * 2, int2(0, 0), int2(RENDER) - 1);
+        if (distance_at(depth.Load(int3(t, 0))) < KEEP_BEYOND) {
+            discard;
+        }
     }
     float3 rgb = USE_BARE != 0u ? bare.SampleLevel(smooth, uv, 0).rgb : full.SampleLevel(smooth, uv, 0).rgb;
     return float4(decode(rgb), 1.0);
@@ -463,102 +504,210 @@ float4 hud(Corner c) : SV_Target {
     return hud_at(c.uv);
 }
 
-// Whether the ray's point at inverse distance `w` is at or behind the
-// picture's surface there.
-bool behind(float3 o, float3 d, float w, out float2 uv) {
-    float3 p = o + d / w;
-    if (!projected(p, uv)) {
-        return false;
+// The pyramid's levels past the distances themselves (`hiz`'s mips).
+static const int TOP = 7;
+
+// Nearest: a level of the pyramid, each pixel the nearest of the 2x2 of
+// the level before (the first from the distances; past the picture's edge
+// nothing, endlessly far).
+float reduce(Corner c) : SV_Target {
+    int2 p = int2(c.at.xy) * 2;
+    float m = 1e30;
+    [unroll] for (uint k = 0u; k < 4u; k++) {
+        int2 q = p + int2(k & 1u, k >> 1u);
+        if (REDUCE_LEVEL == 0u) {
+            if (all(q < int2(PIC))) {
+                m = min(m, zmap.Load(int3(q, 0)));
+            }
+        } else {
+            m = min(m, hiz.Load(int3(q, 0)));
+        }
     }
-    int2 at = int2(min(uv * PIC, PIC - 1.0));
-    return -p.z >= zmap.Load(int3(at, 0));
+    return m;
 }
 
-// Whether the ray's point at inverse distance `w` is in the picture, in
-// front of its surface there.
-bool in_front(float3 o, float3 d, float w) {
-    float3 p = o + d / w;
-    float2 uv;
-    if (!projected(p, uv)) {
-        return false;
+// The nearest distance of the block `cell` of the pyramid's `level`
+// (2^level pixels square).
+float nearest_at(int level, int2 cell) {
+    if (level == 0) {
+        return zmap.Load(int3(clamp(cell, int2(0, 0), int2(PIC) - 1), 0));
     }
-    int2 at = int2(min(uv * PIC, PIC - 1.0));
-    return -p.z < zmap.Load(int3(at, 0));
+    return hiz.Load(int3(cell, level - 1));
 }
+
+// Where to sample the colour for the point `px` (pixels) of the picture's
+// surface: there, smoothly between its pixels, but not toward a pixel
+// across a jump in depth (a near thing's edge), whose colour is of
+// another thing: the edges stay as sharp as the picture has them.
+float2 crisp(float2 px) {
+    float2 mid = floor(px) + 0.5;
+    float2 off = px - mid;
+    float z = zmap.Load(int3(int2(mid), 0));
+    int2 toward = int2(clamp(mid + sign(off), float2(0.0, 0.0), PIC - 1.0));
+    float zx = zmap.Load(int3(toward.x, int(mid.y), 0));
+    float zy = zmap.Load(int3(int(mid.x), toward.y, 0));
+    if (beyond(zx, z) || beyond(z, zx)) {
+        off.x = 0.0;
+    }
+    if (beyond(zy, z) || beyond(z, zy)) {
+        off.y = 0.0;
+    }
+    return (mid + off) / PIC;
+}
+
+// The most a ray is followed for, in blocks.
+static const uint MARCH_LIMIT = 128u;
 
 float4 view(Corner c) : SV_Target {
     float3 de = float3(lerp(EYE_TAN.x, EYE_TAN.y, c.uv.x), lerp(EYE_TAN.z, EYE_TAN.w, c.uv.y), -1.0);
     float3 d = float3(dot(ROT0, de), dot(ROT1, de), dot(ROT2, de));
     float3 o = ORIGIN;
-    const uint STEPS = MARCH_STEPS;
-    float last = W_MAX;
-    float hit = -1.0;
-    float2 uv;
-    [loop] for (uint i = 0u; i < STEPS; i++) {
-        // Squared, for more steps far off; the last one some kilometres out.
-        float f = 1.0 - float(i) / float(STEPS);
-        float w = max(W_MAX * f * f, 1e-4);
-        if (behind(o, d, w, uv)) {
-            hit = w;
+
+    // The ray from 0.1 m out to a hundred kilometres, the part of it in
+    // front of the camera.
+    const float CLIP = 1e-3;
+    float3 a = o + d / W_MAX;
+    float3 b = o + d / 1e-5;
+    bool from_start = true;
+    bool inside = (-a.z >= CLIP) || (-b.z >= CLIP);
+    if (-a.z < CLIP) {
+        a = lerp(a, b, (CLIP + a.z) / (a.z - b.z));
+        from_start = false;
+    } else if (-b.z < CLIP) {
+        b = lerp(a, b, (CLIP + a.z) / (a.z - b.z));
+    }
+    // Its line through the picture, in pixels; the inverse of the ray's
+    // distance runs evenly along it.
+    float2 sa = to_pixel(a);
+    float2 sb = to_pixel(b);
+    float ka = 1.0 / max(-a.z, CLIP);
+    float kb = 1.0 / max(-b.z, CLIP);
+    float len = length(sb - sa);
+    float2 dir = len > 1e-4 ? (sb - sa) / len : float2(1.0, 0.0);
+    len = max(len, 1e-4);
+    float dk = (kb - ka) / len;
+    // The part of the line in the picture.
+    float t0 = 0.0;
+    float t1 = len;
+    [unroll] for (uint ax = 0u; ax < 2u; ax++) {
+        if (abs(dir[ax]) < 1e-8) {
+            if (sa[ax] < 0.0 || sa[ax] >= PIC[ax]) {
+                inside = false;
+            }
+        } else {
+            float lo = (0.0 - sa[ax]) / dir[ax];
+            float hi = (PIC[ax] - 1e-3 - sa[ax]) / dir[ax];
+            t0 = max(t0, min(lo, hi));
+            t1 = min(t1, max(lo, hi));
+        }
+    }
+    inside = inside && t0 <= t1;
+    if (t0 > 0.0) {
+        from_start = false;
+    }
+    // From where the line comes into the picture.
+    sa += dir * t0;
+    ka += dk * t0;
+    t1 -= t0;
+    float2 safe = dir >= 0.0 ? max(dir, 1e-6) : min(dir, -1e-6);
+
+    // 0: the ray meets nothing; 1: it meets the surface at `at_px`; 2: it
+    // goes behind a near thing's edge at `at_px` (its surface `near_z`).
+    uint outcome = 0u;
+    float2 at_px = sa;
+    float near_z = 0.0;
+    if (inside) {
+        int level = 0;
+        float t = 0.0;
+        bool first = true;
+        uint i = 0u;
+        [loop] for (; i < MARCH_LIMIT; i++) {
+            if (t > t1) {
+                break;
+            }
+            float2 p = sa + dir * t;
+            float size = float(1u << uint(level));
+            float2 cell = floor(p / size);
+            float z = nearest_at(level, int2(cell));
+            // Where the line leaves the block.
+            float2 edge = (cell + step(0.0, dir)) * size;
+            float2 out_ = (edge - p) / safe;
+            float te = min(t + min(out_.x, out_.y), t1);
+            float k_in = ka + dk * t;
+            // In front of every surface in the block all the way across:
+            // past it, and on in bigger blocks.
+            if (min(k_in, ka + dk * te) * z > 1.0) {
+                t = max(te, t) + max(0.01, te * 1e-6);
+                level = min(level + 1, TOP);
+                first = false;
+                continue;
+            }
+            if (level > 0) {
+                level--;
+                continue;
+            }
+            // A pixel whose surface the ray reaches.
+            if (k_in * z > 1.0) {
+                // In front of it coming in: it crosses the surface here.
+                float th = abs(dk) > 1e-12 ? clamp((1.0 / z - ka) / dk, t, te) : t;
+                at_px = sa + dir * th;
+                outcome = 1u;
+                // A pixel of the far surface's band before a near thing's
+                // edge that the ray would go behind: part of the gap.
+                if (len > 2.0 * BAND) {
+                    [unroll] for (uint j = 1u; j <= uint(BAND); j++) {
+                        float2 q = at_px + dir * float(j);
+                        if (all(q >= 0.0) && all(q < PIC)) {
+                            float zq = zmap.Load(int3(int2(q), 0));
+                            if (zq < NEAR_EDGE && zq * 1.4 < z && (ka + dk * (th + float(j))) * zq < 1.0) {
+                                outcome = 2u;
+                                at_px = q;
+                                near_z = zq;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if (first) {
+                // Behind it from the first: in front of everything nearer
+                // than 0.1 m, a hit; coming into the picture behind its
+                // surface (behind something the picture does not show),
+                // none.
+                outcome = from_start ? 1u : 0u;
+                at_px = p;
+            } else {
+                // Behind it coming in, in front of the pixel before: the
+                // step of one surface, a hit; a jump in depth, the near
+                // thing's edge, with what the ray sees behind it not in
+                // the picture.
+                float before = nearest_at(0, int2(floor(p - dir * 0.5)));
+                outcome = beyond(before, z) ? 2u : 1u;
+                at_px = p;
+                near_z = z;
+            }
             break;
         }
-        last = w;
-    }
-    // Not `hit < 0.0 && behind(...)`: HLSL's && does not short-circuit, and
-    // the call would leave `uv` at the far point for every ray, which the
-    // refinement below does not always replace (a step that lands just
-    // behind the surface): a seam at each step's distance.
-    if (hit < 0.0) {
-        if (behind(o, d, 1e-5, uv)) {
-            hit = 1e-5;
+        if (i == MARCH_LIMIT && t <= t1) {
+            // Followed for long enough: where it got to.
+            outcome = 1u;
+            at_px = sa + dir * t;
         }
     }
-    if (hit < 0.0) {
-        // Farther than every step: the sky (the far plane, endlessly far),
-        // the same from wherever along the ray's direction it is seen.
+    if (outcome == 1u) {
+        return float4(decode(scene_at(crisp(at_px))), 1.0);
+    }
+    if (outcome == 2u && !OVERLAY) {
+        // Alone: filled (`gap_fill`). Over another picture, that one
+        // shows it.
+        return float4(gap_fill(o, d, at_px, dir, near_z), 1.0);
+    }
+    if (outcome == 0u) {
+        // Farther than everything: the sky (the far plane, endlessly
+        // far), the same from wherever along the ray's direction it is
+        // seen.
         float2 sky;
         if (projected(d, sky) && zmap.Load(int3(int2(min(sky * PIC, PIC - 1.0)), 0)) >= 1e4) {
             return float4(decode(scene_at(sky)), 1.0);
-        }
-    }
-
-    if (hit > 0.0) {
-        float lo = hit;
-        float hi = last;
-        [unroll] for (uint k = 0u; k < 10u; k++) {
-            float mid = 0.5 * (lo + hi);
-            float2 at;
-            if (behind(o, d, mid, at)) {
-                lo = mid;
-                uv = at;
-            } else {
-                hi = mid;
-            }
-        }
-        // A ray that comes into the picture already behind its surface
-        // went behind something the picture does not show: not a hit.
-        if (in_front(o, d, hi) || hi >= W_MAX) {
-            // Over another picture: a ray that crossed the surface at a jump
-            // in depth (an edge, with what is behind it not in this
-            // picture) is not a hit either; the other picture shows it.
-            float3 p = o + d / lo;
-            int2 at = int2(min(uv * PIC, PIC - 1.0));
-            float surface = zmap.Load(int3(at, 0));
-            // Behind it by more than a step of one surface could be, and
-            // more than the refinement leaves unknown (the distance between
-            // its last points, metres far off): a jump in depth.
-            float3 q = o + d / hi;
-            float unknown = max(q.z - p.z, 0.0);
-            bool seen = -p.z - surface <= 0.04 * surface + 0.05 + unknown;
-            if (!seen && !OVERLAY) {
-                // Alone: the far surface beside the jump fills the gap.
-                uv = gap_uv(o, d, lo, uv, surface);
-                seen = true;
-            }
-            if (seen) {
-                return float4(decode(scene_at(uv)), 1.0);
-            }
-
         }
     }
     if (OVERLAY) {
@@ -637,6 +786,13 @@ pub(crate) struct Eye {
     pub overlay: bool,
 }
 
+/// Where the views of each of the pyramid's levels alone start, in the
+/// heap of shader views (as the source of the next level's pass, at the
+/// pyramid's register: the table is bound that many further on) and in
+/// that of targets.
+const SRV_LEVELS: u32 = 9;
+const RTV_LEVELS: u32 = 5;
+
 /// Inverse of the nearest distance a ray looks for a point at (0.1 m).
 const W_MAX: f32 = 10.0;
 
@@ -666,20 +822,12 @@ fn params(c: &Common, eye: Option<&Eye>) -> Params {
     for (row, a) in g[8..11].iter_mut().zip(c.axes) {
         *row = [a[0], a[1], a[2], 0.0];
     }
-    // Fewer steps where the eye is near the picture's camera (the title's
-    // camera moved with the head leaves only the eyes' spacing): the
-    // surface moves little across the picture then.
-    let steps = eye.map_or(64u32, |e| {
-        let n = (e.origin[0] * e.origin[0] + e.origin[1] * e.origin[1] + e.origin[2] * e.origin[2])
-            .sqrt();
-        (16.0 + n * 100.0).clamp(16.0, 64.0) as u32
-    });
     let fill = if eye.is_some_and(|e| e.overlay) {
         -1.0
     } else {
         c.fill
     };
-    g[11] = [fill, bits(steps), c.picture[0], c.picture[1]];
+    g[11] = [fill, 0.0, c.picture[0], c.picture[1]];
     g[12] = [
         bits(u32::from(c.hud_apart) | u32::from(c.has_ui) << 1 | u32::from(c.whole_hud) << 2),
         0.0,
@@ -696,6 +844,18 @@ fn params(c: &Common, eye: Option<&Eye>) -> Params {
 /// The cover's format: its coverage and where the controller's ray meets
 /// the picture.
 const COVER_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32G32B32A32_FLOAT;
+
+/// The levels of the pyramid of nearest distances past the distances
+/// themselves (the shader's `TOP`): its biggest blocks 128 pixels square.
+const HIZ_LEVELS: u32 = 7;
+
+/// The size of the pyramid's first level (half the picture's, rounded up
+/// so that every level halves evenly).
+fn hiz_size(picture: (u32, u32)) -> (u32, u32) {
+    let block = 1u32 << HIZ_LEVELS;
+    let half = |n: u32| n.div_ceil(block) * (block / 2);
+    (half(picture.0), half(picture.1))
+}
 
 /// The panorama's size: about 11 pixels a degree across.
 const PANORAMA: (u32, u32) = (4096, 2048);
@@ -715,6 +875,7 @@ pub(crate) struct View {
     view: ID3D12PipelineState,
     hud: ID3D12PipelineState,
     coverage: ID3D12PipelineState,
+    reduce: ID3D12PipelineState,
     /// Each picture slot's coverage of its middle by the interface (1x1).
     covers: [ID3D12Resource; 2],
     views: ID3D12DescriptorHeap,
@@ -725,7 +886,9 @@ pub(crate) struct View {
     /// The picture's distances, and the size it was made for.
     /// Each picture slot's distances (`draw`'s `slot`: one per eye when
     /// the title draws them in turn), and the picture each was made for.
-    zmap: [Option<(ID3D12Resource, (u32, u32))>; 2],
+    /// With each, the pyramid of its nearest distances (from its second
+    /// level, [`HIZ_LEVELS`] mips).
+    zmap: [Option<(ID3D12Resource, ID3D12Resource, (u32, u32))>; 2],
     /// The serial of the picture whose distances (and panorama) are made.
     prepped: [u64; 2],
     pano: ID3D12Resource,
@@ -739,6 +902,15 @@ fn committed(
     size: (u32, u32),
     format: DXGI_FORMAT,
 ) -> windows::core::Result<ID3D12Resource> {
+    committed_mips(device, size, format, 1)
+}
+
+fn committed_mips(
+    device: &ID3D12Device,
+    size: (u32, u32),
+    format: DXGI_FORMAT,
+    mips: u16,
+) -> windows::core::Result<ID3D12Resource> {
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
@@ -749,7 +921,7 @@ fn committed(
         Width: u64::from(size.0),
         Height: size.1,
         DepthOrArraySize: 1,
-        MipLevels: 1,
+        MipLevels: mips,
         Format: format,
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
@@ -782,7 +954,7 @@ impl View {
         use windows::core::s;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            NumDescriptors: 8,
+            NumDescriptors: 9,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
@@ -844,6 +1016,7 @@ impl View {
         let view_ps = crate::host::compile(SOURCE, s!("view"), s!("ps_5_1"))?;
         let hud_ps = crate::host::compile(SOURCE, s!("hud"), s!("ps_5_1"))?;
         let cover_ps = crate::host::compile(SOURCE, s!("coverage"), s!("ps_5_1"))?;
+        let reduce_ps = crate::host::compile(SOURCE, s!("reduce"), s!("ps_5_1"))?;
         // SAFETY: descriptions point at live data through each call; the
         // blob's bytes are used before it is dropped.
         unsafe {
@@ -893,17 +1066,20 @@ impl View {
             let view = pipeline(&view_ps, format)?;
             let hud = pipeline(&hud_ps, format)?;
             let coverage = pipeline(&cover_ps, COVER_FORMAT)?;
+            let reduce = pipeline(&reduce_ps, DXGI_FORMAT_R32_FLOAT)?;
             let views: ID3D12DescriptorHeap =
                 device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: 8,
+                    // The eight sources, the pyramid whole, and each of its
+                    // levels but the last alone (`SRV_LEVELS`).
+                    NumDescriptors: SRV_LEVELS + HIZ_LEVELS - 1,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     NodeMask: 0,
                 })?;
             let targets: ID3D12DescriptorHeap =
                 device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                    NumDescriptors: 5,
+                    NumDescriptors: RTV_LEVELS + HIZ_LEVELS,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
                     NodeMask: 0,
                 })?;
@@ -933,6 +1109,7 @@ impl View {
                 view,
                 hud,
                 coverage,
+                reduce,
                 covers,
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
@@ -991,24 +1168,33 @@ impl View {
         };
         self.idle();
         let size = (picture.width, picture.height);
-        if self.zmap[slot].as_ref().is_none_or(|z| z.1 != size) {
-            self.zmap[slot] = Some((committed(&self.device, size, DXGI_FORMAT_R32_FLOAT)?, size));
+        if self.zmap[slot].as_ref().is_none_or(|z| z.2 != size) {
+            self.zmap[slot] = Some((
+                committed(&self.device, size, DXGI_FORMAT_R32_FLOAT)?,
+                committed_mips(
+                    &self.device,
+                    hiz_size(size),
+                    DXGI_FORMAT_R32_FLOAT,
+                    HIZ_LEVELS as u16,
+                )?,
+                size,
+            ));
             self.prepped[slot] = 0;
         }
-        let Some((zmap, _)) = self.zmap[slot].clone() else {
+        let Some((zmap, hiz, _)) = self.zmap[slot].clone() else {
             return Ok(());
         };
         let fresh = self.prepped[slot] != picture.serial;
         let bare = picture.bare.as_ref().unwrap_or(&picture.texture);
-        let srv = |texture: &ID3D12Resource, format: DXGI_FORMAT, at: u32| {
+        let srv_mips = |texture: &ID3D12Resource, format: DXGI_FORMAT, at: u32, mips: (u32, u32)| {
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: format,
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     Texture2D: D3D12_TEX2D_SRV {
-                        MostDetailedMip: 0,
-                        MipLevels: 1,
+                        MostDetailedMip: mips.0,
+                        MipLevels: mips.1,
                         ..Default::default()
                     },
                 },
@@ -1020,6 +1206,9 @@ impl View {
                 self.device
                     .CreateShaderResourceView(texture, Some(&view), cpu);
             }
+        };
+        let srv = |texture: &ID3D12Resource, format: DXGI_FORMAT, at: u32| {
+            srv_mips(texture, format, at, (0, 1));
         };
         let common = &Common {
             has_ui: picture.interface.is_some(),
@@ -1037,13 +1226,17 @@ impl View {
             None => srv(bare, picture.format, 6),
         }
         srv(&cover, COVER_FORMAT, 7);
-        let rtv = |texture: &ID3D12Resource, format: DXGI_FORMAT, at: u32| {
+        srv_mips(&hiz, DXGI_FORMAT_R32_FLOAT, 8, (0, HIZ_LEVELS));
+        for level in 0..HIZ_LEVELS - 1 {
+            srv_mips(&hiz, DXGI_FORMAT_R32_FLOAT, SRV_LEVELS + level, (level, 1));
+        }
+        let rtv_mip = |texture: &ID3D12Resource, format: DXGI_FORMAT, at: u32, mip: u32| {
             let view = D3D12_RENDER_TARGET_VIEW_DESC {
                 Format: format,
                 ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
                     Texture2D: D3D12_TEX2D_RTV {
-                        MipSlice: 0,
+                        MipSlice: mip,
                         PlaneSlice: 0,
                     },
                 },
@@ -1057,11 +1250,18 @@ impl View {
                 cpu
             }
         };
+        let rtv = |texture: &ID3D12Resource, format: DXGI_FORMAT, at: u32| {
+            rtv_mip(texture, format, at, 0)
+        };
         let image_target = rtv(image, self.format, 0);
         let z_target = rtv(&zmap, DXGI_FORMAT_R32_FLOAT, 1);
         let pano_target = rtv(&self.pano, PANORAMA_FORMAT, 2);
         let hud_target = hud.map(|(texture, size)| (rtv(texture, self.format, 3), size));
         let cover_target = rtv(&cover, COVER_FORMAT, 4);
+        let hiz_targets: Vec<_> = (0..HIZ_LEVELS)
+            .map(|level| rtv_mip(&hiz, DXGI_FORMAT_R32_FLOAT, RTV_LEVELS + level, level))
+            .collect();
+        let hiz_base = hiz_size(size);
 
         // What the picture's passes read, once each.
         let mut sources = vec![picture.texture.clone()];
@@ -1188,6 +1388,42 @@ impl View {
                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                 ),
             ]);
+            if fresh {
+                // The pyramid, level by level from the distances, each
+                // read alone by the next.
+                list.SetPipelineState(&self.reduce);
+                let heap = self.views.GetGPUDescriptorHandleForHeapStart();
+                for (level, target) in (0u32..).zip(&hiz_targets) {
+                    list.ResourceBarrier(&[transition_sub(
+                        &hiz,
+                        level,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    )]);
+                    let mut table = heap;
+                    if level > 0 {
+                        table.ptr += u64::from((SRV_LEVELS + level - 1 - 8) * self.step);
+                    }
+                    list.SetGraphicsRootDescriptorTable(0, table);
+                    list.SetGraphicsRoot32BitConstant(1, level, 12 * 4 + 1);
+                    list.OMSetRenderTargets(1, Some(target), false, None);
+                    whole(list, ((hiz_base.0 >> level).max(1), (hiz_base.1 >> level).max(1)));
+                    list.DrawInstanced(3, 1, 0, 0);
+                    list.ResourceBarrier(&[transition_sub(
+                        &hiz,
+                        level,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    )]);
+                }
+                list.SetGraphicsRootDescriptorTable(0, heap);
+            } else {
+                list.ResourceBarrier(&[transition(
+                    &hiz,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                )]);
+            }
             list.SetPipelineState(&self.view);
             list.OMSetRenderTargets(1, Some(&image_target), false, None);
             for eye in eyes {
@@ -1237,6 +1473,11 @@ impl View {
                 D3D12_RESOURCE_STATE_COMMON,
             ));
             to_rest.push(transition(
+                &hiz,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+            ));
+            to_rest.push(transition(
                 &self.pano,
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                 D3D12_RESOURCE_STATE_COMMON,
@@ -1256,6 +1497,7 @@ impl View {
         }
         self.prepped[slot] = picture.serial;
         sources.push(zmap);
+        sources.push(hiz);
         sources.push(self.pano.clone());
         self.reading = sources;
         Ok(())
@@ -1288,6 +1530,7 @@ mod tests {
             (s!("prep"), s!("ps_5_1")),
             (s!("panorama"), s!("ps_5_1")),
             (s!("view"), s!("ps_5_1")),
+            (s!("reduce"), s!("ps_5_1")),
         ] {
             crate::host::compile(SOURCE, entry, profile).expect("immersive shader");
         }
@@ -1330,14 +1573,14 @@ mod tests {
         assert_eq!(g[7], [0.5, 0.6, 0.7, W_MAX]);
         assert_eq!(g[10][..3], [0.0, -1.0, 0.0]);
         assert_eq!([g[11][0], g[11][2], g[11][3]], [0.6, 3840.0, 2160.0]);
-        // A metre from the picture's camera: every step; at the eyes'
-        // spacing only: the fewest.
-        assert_eq!(g[11][1].to_bits(), 64);
-        let near = Eye {
-            origin: [0.032, 0.0, 0.0],
-            ..eye
-        };
-        let Params(g) = params(&common, Some(&near));
-        assert_eq!(g[11][1].to_bits(), 19);
+    }
+
+    #[test]
+    fn the_pyramid_halves_evenly_to_its_top() {
+        assert_eq!(hiz_size((2560, 1440)), (1280, 768));
+        assert_eq!(hiz_size((2048, 64)), (1024, 64));
+        let (w, h) = hiz_size((1921, 1081));
+        assert!(w * 2 >= 1921 && h * 2 >= 1081);
+        assert_eq!((w % 64, h % 64), (0, 0));
     }
 }
