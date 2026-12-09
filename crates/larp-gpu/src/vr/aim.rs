@@ -47,6 +47,24 @@ pub(super) fn steering() -> bool {
         .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(250))
 }
 
+/// When something was last carried in the player's right hand (a weapon:
+/// `larp_hle::aimtarget::gun_placed`).
+static HELD: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Something is carried in the player's right hand now (a weapon).
+pub fn holding() {
+    *HELD.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
+/// Whether something was carried in the player's right hand lately: the
+/// crosshair is moved (and the interface's middle left out for it) only
+/// then, there being none unarmed.
+pub(super) fn armed() -> bool {
+    HELD.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(250))
+}
+
 /// For the log: shots given the controller, and those left alone.
 struct Told {
     since: Option<Instant>,

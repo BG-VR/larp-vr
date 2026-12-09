@@ -1901,10 +1901,12 @@ fn run(
                             whole_hud: WHOLE_INTERFACE.get().is_some_and(|f| f()),
                             nearest: 0.0,
                             // The crosshair to where the right controller
-                            // points, while it steers the title's aim (with
-                            // the interface apart: the crosshair is then
-                            // the scene's, at its place in the picture).
-                            crosshair: (panel_on && shown.bare.is_some() && aim::steering())
+                            // points, while it steers the title's aim with
+                            // a weapon in hand (with the interface apart:
+                            // the crosshair is then the scene's, at its
+                            // place in the picture); unarmed, the
+                            // interface's middle is left as it is.
+                            crosshair: (panel_on && shown.bare.is_some() && aim::steering() && aim::armed())
                                 .then(pad::aim)
                                 .flatten()
                                 .map(|(aim, _)| {

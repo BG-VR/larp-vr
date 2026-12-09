@@ -165,6 +165,7 @@ pub fn gun_placed(entity: usize, out: *mut [[f32; 4]; 4]) {
     if !attachment.is_some_and(|a| crate::arms::in_hand(a.1)) {
         return;
     }
+    larp_gpu::vr::aim::holding();
     // The gun itself (on a bone of its own): its barrel and up as the title
     // holds it, for the hand to be turned so the barrel goes along the
     // controller.
