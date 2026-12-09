@@ -2310,6 +2310,67 @@ pub(super) fn host_is_intel() -> bool {
     HOST_IS_INTEL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The forms of a translation that are for an Intel card under Windows only (Intel's driver
+/// and its compiler `igc-default64.dll`; #2246), one bit each. Every other host (NVIDIA, AMD,
+/// and Intel under Wine, where the programs go to vkd3d-proton and ANV) has none, and its
+/// translations are what they were without them.
+pub const INTEL_COMMITTED_GUARD: u8 = 1;
+
+/// What is asked of an Intel form by its variable: `1` on whatever the host, `0` off, unset
+/// by the host (an Intel card, not under Wine).
+fn intel_form_asked(name: &str) -> Option<bool> {
+    match std::env::var(name).ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+/// An Intel form as it comes out: as `asked`, else on an Intel card not under Wine.
+fn intel_form_for(asked: Option<bool>, intel: bool, wine: bool) -> bool {
+    asked.unwrap_or(intel && !wine)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`intel_forms`] as given, whatever the host and the
+    /// environment say.
+    pub(super) static TEST_INTEL_FORMS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// The Intel forms that are on (`INTEL_*` bits): 0 on any host that is not an Intel card
+/// under Windows unless a form's variable asks for it. Part of the translation cache's key
+/// where it is not 0 (`larp-gpu` `shader_cache`), so the keys of other hosts do not hold it.
+/// The variables are read once; the host is asked at each call (it is told when the device
+/// is made, before any translation).
+pub fn intel_forms() -> u8 {
+    #[cfg(test)]
+    if let Some(forms) = TEST_INTEL_FORMS.get() {
+        return forms;
+    }
+    static ASKED: std::sync::OnceLock<[Option<bool>; 1]> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| [intel_form_asked("LARP_COMMITTED_GUARD")]);
+    let (intel, wine) = (host_is_intel(), super::on_wine());
+    let mut forms = 0;
+    for (bit, asked) in [INTEL_COMMITTED_GUARD].into_iter().zip(asked) {
+        if intel_form_for(*asked, intel, wine) {
+            forms |= bit;
+        }
+    }
+    forms
+}
+
+/// `LARP_COMMITTED_GUARD` ([`INTEL_COMMITTED_GUARD`]): an inline ray query's `Committed*`
+/// getters are read in a block that only a committed triangle hit enters (`rayquery.rs`),
+/// not in every lane with the result selected after. Both are defined D3D12 (a getter of
+/// a query that committed nothing returns a value nobody uses), but Intel's Xe2 driver
+/// (B570 and B580, 32.0.101.9175) hung the device in the title's ray-query passes with the
+/// second (`DXGI_ERROR_DEVICE_HUNG` at a dispatch of the first world frames, #2246), found
+/// by MaxiMaster3557 (cnf-larp-arc-b580 `55edfe65`).
+pub(super) fn committed_guard() -> bool {
+    intel_forms() & INTEL_COMMITTED_GUARD != 0
+}
+
 /// `LARP_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD
 /// host only (a WGP's two CUs have separate vector caches; NVIDIA's SM does
 /// not, and pays for globally coherent UAVs for nothing). The variable is
@@ -16858,5 +16919,33 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+}
+
+#[cfg(test)]
+mod intel_form_tests {
+    use super::{INTEL_COMMITTED_GUARD, TEST_INTEL_FORMS, committed_guard, intel_form_for};
+
+    /// An Intel form is on by default on an Intel card under Windows only, and its variable
+    /// decides on any host.
+    #[test]
+    fn an_intel_form_follows_the_host_unless_asked() {
+        assert!(intel_form_for(None, true, false));
+        assert!(!intel_form_for(None, true, true), "not under Wine");
+        assert!(!intel_form_for(None, false, false), "not on another vendor's card");
+        assert!(!intel_form_for(None, false, true));
+        for (intel, wine) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert!(intel_form_for(Some(true), intel, wine));
+            assert!(!intel_form_for(Some(false), intel, wine));
+        }
+    }
+
+    #[test]
+    fn the_committed_guard_is_its_bit_of_the_forms() {
+        let was = TEST_INTEL_FORMS.replace(Some(0));
+        assert!(!committed_guard());
+        TEST_INTEL_FORMS.set(Some(INTEL_COMMITTED_GUARD));
+        assert!(committed_guard());
+        TEST_INTEL_FORMS.set(was);
     }
 }

@@ -3383,8 +3383,10 @@ fn create() -> windows::core::Result<Host> {
         );
         if is_intel() {
             tracing::info!(
+                intel_forms = larp_shader::emit::intel_forms(),
                 "host device: Intel GPU on Windows detected (Intel Arc workarounds active: LARP_NO_LIVE_QUADS \
-                 default, no-op blend on targets with write mask 0; NVIDIA and AMD unaffected)"
+                 default, no-op blend on targets with write mask 0, the translator's Intel forms; NVIDIA and \
+                 AMD unaffected)"
             );
         }
         let is_amd = adapter

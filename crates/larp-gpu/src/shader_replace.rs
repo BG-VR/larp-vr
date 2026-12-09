@@ -166,6 +166,10 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// Same program and interface compiled with `LARP_COMMITTED_GUARD` defined (`intel/`),
+    /// for an Intel card under Windows ([`host_build`]); its `wide` is that build for the
+    /// 2M-slot heap.
+    intel: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -226,7 +230,7 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152", "intel", "intel/heap-2097152"] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -286,7 +290,25 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
-    files().get(&(hash, stage))
+    files().get(&(hash, stage)).map(|file| host_build(file, committed_guard()))
+}
+
+/// Whether this host takes the replacements' builds with the ray queries' `Committed*`
+/// getters behind a branch: where the translator's own ray queries have them so
+/// (`larp_shader::emit::intel_forms`: an Intel card under Windows, or as
+/// `LARP_COMMITTED_GUARD` asks). Asked at each call: the host is known once its device is.
+fn committed_guard() -> bool {
+    larp_shader::emit::intel_forms() & larp_shader::emit::INTEL_COMMITTED_GUARD != 0
+}
+
+/// The build of replacement `file` for this host: its `intel/` build where `guard`
+/// ([`committed_guard`]) and the folder has one (the programs that read a committed hit),
+/// the file itself on every other host and for every other program.
+fn host_build(file: &File, guard: bool) -> &File {
+    match file.intel.as_deref() {
+        Some(intel) if guard => intel,
+        _ => file,
+    }
 }
 
 /// The build of a replacement for the host's view heap. Every 1M-slot build
@@ -595,6 +617,12 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .map(Box::new);
             file.od = Some(Box::new(od));
         }
+        if let Some(mut intel) = load_variant(&dir.join("intel").join(&fname), file, "Intel", refused) {
+            intel.wide =
+                load_variant(&dir.join("intel").join("heap-2097152").join(&fname), file, "Intel wide", refused)
+                    .map(Box::new);
+            file.intel = Some(Box::new(intel));
+        }
     }
 }
 
@@ -808,6 +836,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        intel: None,
     };
     Ok(((hash, stage), file))
 }

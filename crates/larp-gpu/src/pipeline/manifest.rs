@@ -448,7 +448,8 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// (`host_uses_wave32`), the host's float lowering mode
 /// (`host_float_bits`), whether the host is NVIDIA's (`host_nvidia`),
 /// every switch a translation reads
-/// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
+/// (`larp_shader::SWITCHES`), the forms for an Intel card under Windows where any is on
+/// (`intel_forms`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
 /// whatever their prefix, so none is left to [`blob_env`]; the sources, that
 /// file are in the executable's hash
@@ -474,6 +475,12 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&float_bits.to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+    // The Intel forms, as the shader cache's identity takes them: nothing where none is on.
+    let intel_forms = larp_shader::emit::intel_forms();
+    if intel_forms != 0 {
+        hash.update(b"INTEL_FORMS=");
+        hash.update(&[intel_forms, 0]);
+    }
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
         hash.update(&(name.len() as u64).to_le_bytes());
