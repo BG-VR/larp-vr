@@ -106,7 +106,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_VR_CURVED` | `0`, `1` | `1` | Curved screen where the runtime supports cylinder layers; `0` for flat. |
 | `LARP_VR_FOLLOW` | `0`, `1` | `0` | `1` fixes the screen to the head instead of the room. |
 | `LARP_VR_HEIGHT` | metres, `-5..5` | `0` | Raises or lowers the screen from eye height. |
-| `LARP_VR_MODE` | `screen`, `immersive` | `screen` | The mode at start; `Ctrl+F11` switches while playing. `screen`: the virtual screen (3D like a 3D film when depth is available). `immersive`: the picture fills the headset at the game's field of view and true scale, and your head turns the game's camera (build 1.0.2.1). Both need an upscaler on for depth (below). |
+| `LARP_VR_MODE` | `screen`, `immersive` | `immersive` | The mode at start; `Ctrl+F11` switches while playing. `screen`: the virtual screen (3D like a 3D film when depth is available). `immersive`: the picture fills the headset at the game's field of view and true scale, and your head turns the game's camera (build 1.0.2.1). Both need an upscaler on for depth (below). |
 | `LARP_VR_3D` | `0`, `1` | `1` | Makes a separate picture for each eye from the game's depth buffer. Depth is only there while an upscaler (DLSS, FSR or DittoSR super resolution, any quality) is on in `F10`; without it the picture stays flat. |
 | `LARP_VR_3D_STRENGTH` | `0..3` | `1` | `screen` mode: how much depth (1 = up to 3% of the screen width between the eyes for far scenery). |
 | `LARP_VR_CONVERGENCE` | game metres, `0.5..100` | `5` | `screen` mode: what distance in the game sits in the screen's plane; nearer pops out, farther goes behind. |
@@ -124,10 +124,10 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_VR_RECENTER_DELAY` | seconds, `0..10` | `3` | `F11` recentres after this countdown (a beep each second). |
 | `LARP_VR_STEREO` | `depth`, `hybrid`, `alternate`, `pairs` | `depth` | `immersive` mode: `depth` makes both eyes from each frame's depth. The others have the game draw each eye in turn by moving its camera (build 1.0.2.1): `hybrid` shows each eye the newest frame with gaps from its own last, `alternate` only its own; `pairs` (experimental) holds the game's clocks still for the right eye's frame, so both eyes show the same moment. |
 | `LARP_VR_CONTROLLERS` | `0`, `1` | `1` | VR: the headset's controllers are the game's gamepad (pad slot 0, connected from the start), with rumble. Steam Frame controllers have every Xbox control in place; Touch-style ones have no d-pad or View. Rebind in SteamVR. See `docs/vr.md`. |
-| `LARP_VR_HANDS` | `0`, `1` | `0` | Experimental. VR `immersive` first person with the controllers as the pad: hands and gun on the controllers, shots and the crosshair along the right controller. See `docs/vr.md`. |
+| `LARP_VR_HANDS` | `0`, `1` | `1` | Experimental. VR `immersive` first person with the controllers as the pad: hands and gun on the controllers, shots and the crosshair along the right controller. See `docs/vr.md`. |
 | `LARP_VR_FILL` | `0`, `1` | `1` | `immersive` mode: the parts of your view outside the game's picture show what it last showed there (dimmed) instead of black. |
 | `LARP_VR_FILL_DIM` | `0..1` | `0.6` | `immersive` mode: brightness of that fill. |
-| `LARP_VR_PREDICT` | `1`, `move`, `0` | `1` | `immersive` mode: between the game's frames, the eyes are drawn from where its camera will be by then (its speed and turn rate over the last few frames, your head's motion left out), so the game's own camera motion stays smooth at a low frame rate. Off in a vehicle. `move`: place only, no turns. |
+| `LARP_VR_PREDICT` | `1`, `move`, `0` | `0` | `immersive` mode: between the game's frames, the eyes are drawn from where its camera will be by then (its speed and turn rate over the last few frames, your head's motion left out), so the game's own camera motion stays smooth at a low frame rate. Off in a vehicle. `move`: place only, no turns. |
 | `LARP_VR_PREDICT_MAX` | seconds, `0..0.25` | `0.1` | `immersive` mode: the farthest ahead it predicts. |
 
 ### Audio

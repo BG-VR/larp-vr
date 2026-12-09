@@ -19,11 +19,11 @@ use std::time::Instant;
 
 use super::{head, pad};
 
-/// Whether the hands are asked for (off unless turned on).
+/// Whether the hands are asked for (on unless turned off).
 pub(super) fn parse(value: Option<&str>) -> bool {
-    matches!(
+    !matches!(
         value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "on" | "yes" | "true")
+        Some("0" | "off" | "no" | "false")
     )
 }
 
@@ -309,10 +309,11 @@ mod tests {
     }
 
     #[test]
-    fn the_hands_are_off_unless_turned_on() {
-        assert!(!super::parse(None));
+    fn the_hands_are_on_unless_turned_off() {
+        assert!(super::parse(None));
         assert!(super::parse(Some("1")));
         assert!(super::parse(Some("yes")));
         assert!(!super::parse(Some("off")));
+        assert!(!super::parse(Some(" 0 ")));
     }
 }

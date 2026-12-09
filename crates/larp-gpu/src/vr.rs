@@ -347,8 +347,8 @@ fn settings() -> &'static Settings {
             .map(|v| v.trim().to_ascii_lowercase())
             .as_deref()
         {
-            Ok("immersive" | "full" | "3d") => Mode::Immersive,
-            _ => Mode::Screen,
+            Ok("screen") => Mode::Screen,
+            _ => Mode::Immersive,
         };
         let six_dof = sixdof::parse(std::env::var("LARP_VR_6DOF").ok().as_deref());
         let mut settings = Settings {

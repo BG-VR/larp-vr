@@ -27,19 +27,19 @@ use super::head;
 /// What is predicted (`LARP_VR_PREDICT`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Predict {
-    /// The camera's place and heading (`1`, the default).
+    /// The camera's place and heading (`1`).
     All,
     /// Its place only (`move`).
     Move,
-    /// Nothing (`0`).
+    /// Nothing (`0`, the default).
     Off,
 }
 
 pub(crate) fn parse(value: Option<&str>) -> Predict {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "off" | "no" | "false") => Predict::Off,
+        Some("1" | "on" | "yes" | "true") => Predict::All,
         Some("move" | "position" | "place") => Predict::Move,
-        _ => Predict::All,
+        _ => Predict::Off,
     }
 }
 
@@ -579,7 +579,7 @@ mod tests {
 
     #[test]
     fn settings_read_as_written() {
-        assert_eq!(parse(None), Predict::All);
+        assert_eq!(parse(None), Predict::Off);
         assert_eq!(parse(Some(" 0 ")), Predict::Off);
         assert_eq!(parse(Some("move")), Predict::Move);
         assert_eq!(parse(Some("1")), Predict::All);

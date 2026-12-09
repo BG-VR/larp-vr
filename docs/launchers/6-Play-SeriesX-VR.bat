@@ -43,8 +43,9 @@ set "LARP_VR=1"
 set "LARP_VR_DISTANCE=3.0"
 set "LARP_VR_SCREEN_WIDTH=4.0"
 set "LARP_VR_CURVED=1"
-rem Immersive mode (Ctrl+F11): an ultrawide output makes the game draw a wider field of view (about 118 degrees across at 5120x1440, 96 at 3440x1440).
-rem set "LARP_VR_MODE=immersive"
+rem The virtual screen instead of immersive (Ctrl+F11 switches).
+rem set "LARP_VR_MODE=screen"
+rem Immersive: an ultrawide output makes the game draw a wider field of view (about 118 degrees across at 5120x1440, 96 at 3440x1440).
 rem set "LARP_RESOLUTION=5120x1440"
 set "LARP_DISPLAY_MODE=windowed"
 set "LARP_PRELOAD_THREADS=high"
