@@ -1923,6 +1923,7 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
         shot_vector_hook(blake3_hex, base);
         gun_attach_hook(blake3_hex, base);
         palette_build_hook(blake3_hex, base);
+        bone_matrix_hook(blake3_hex, base);
     }
     true
 }
@@ -1974,6 +1975,35 @@ fn gun_attach_hook(blake3_hex: &str, base: usize) {
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, gun_attach as *const () as usize, &GUN_ATTACH) } {
         Ok(()) => tracing::info!("hook: gun_attach at title+{:#x} (VR gun on the controller)", f.rva),
         Err(e) => println!("vr             the gun on the controller: gun_attach at title+{:#x} not placed: {e}", f.rva),
+    }
+}
+
+/// The title's `bone_matrix` as it was.
+static BONE_MATRIX: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `bone_matrix(skeleton, bone, out)` (title+0x4EC0A70): the
+/// same, then `larp_hle::arms::bone_got` (what the player wears on a wrist
+/// moved with the hand).
+extern "system" fn bone_matrix(skeleton: usize, bone: i32, out: *mut [[f32; 4]; 4]) -> usize {
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, with this signature.
+    let original: extern "system" fn(usize, i32, *mut [[f32; 4]; 4]) -> usize =
+        unsafe { std::mem::transmute(BONE_MATRIX.load(Ordering::Acquire)) };
+    let r = original(skeleton, bone, out);
+    larp_hle::arms::bone_got(skeleton, bone, out);
+    r
+}
+
+fn bone_matrix_hook(blake3_hex: &str, base: usize) {
+    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.bone_matrix) else {
+        println!("vr             what is worn on a wrist: no bone_matrix for this build");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, bone_matrix as *const () as usize, &BONE_MATRIX) } {
+        Ok(()) => tracing::info!("hook: bone_matrix at title+{:#x} (VR hands: what is worn on a wrist)", f.rva),
+        Err(e) => println!("vr             what is worn on a wrist: bone_matrix at title+{:#x} not placed: {e}", f.rva),
     }
 }
 

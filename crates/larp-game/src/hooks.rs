@@ -1403,6 +1403,13 @@ pub struct Hooks {
     /// the VR hands: the player's gun in first person put on the right
     /// controller (`larp_hle::aimtarget::gun_placed`).
     pub gun_attach: Option<Function>,
+    /// `bone_matrix(skeleton, bone, out)`: a bone's matrix in its model's
+    /// space (64 B: three rows scaled, then its place) from the skeleton's
+    /// pose (`[S]`, past 0x30 bytes, its model-space run from entry
+    /// `[S+0x1D8]`), what draws and attaches things to a bone asks
+    /// (title+0x4EC0A70, about 150 callers). Detoured for the VR hands: what
+    /// the player wears on a wrist moved with the hand (`larp_hle::arms`).
+    pub bone_matrix: Option<Function>,
     /// Offset in the image of the two `f32` a camera frame's sector counts
     /// are scaled by: the frame's position row holds the place within a
     /// sector in x, y, z and, in its fourth float's bits, the sector's x and
@@ -2170,6 +2177,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push r15; push r14; push r12.
         rva: 0x534_D620,
         entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54],
+        rip_relative: &[],
+    }),
+    bone_matrix: Some(Function {
+        // push rsi; sub rsp, 80h.
+        rva: 0x4EC_0A70,
+        entry: &[0x56, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00],
         rip_relative: &[],
     }),
     gun_attach: Some(Function {

@@ -184,17 +184,61 @@ pub fn ray(start: [f32; 3], end: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
 /// the controller's offset from the head, times `LARP_VR_DEPTH`) and its
 /// axes (ahead, left, up), if it is to be.
 pub fn hand(start: [f32; 3]) -> Option<([f32; 3], [[f32; 3]; 3])> {
-    controller(start, pad::aim()?)
+    controller(start, pad::aim()?, super::sixdof::last_camera())
+}
+
+fn controller(start: [f32; 3], pose: (openxr::Posef, openxr::Posef), camera: Option<[f32; 3]>) -> Option<([f32; 3], [[f32; 3]; 3])> {
+    controller_turned(start, pose, camera, head::title_turn()?)
+}
+
+/// The camera the title's frame was last drawn from (in the world, moved
+/// by the head).
+pub fn drawn_camera() -> Option<[f32; 3]> {
+    super::sixdof::last_camera()
+}
+
+/// The controllers as first read for a frame (`key`), the right, the left.
+type Reading = (openxr::Posef, openxr::Posef);
+static READ: std::sync::Mutex<[Option<(i64, Reading)>; 2]> = std::sync::Mutex::new([None, None]);
+
+fn read_for(side: usize, key: Option<i64>) -> Option<Reading> {
+    let now = || if side == 0 { pad::aim() } else { pad::aim_left() };
+    let Some(key) = key else { return now() };
+    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((k, r)) = read[side]
+        && k == key
+    {
+        return Some(r);
+    }
+    let r = now()?;
+    read[side] = Some((key, r));
+    Some(r)
+}
+
+/// As [`hand`] (`side` 0) or [`left_hand`] (1), from the camera drawn from
+/// at `camera` (where the title's will be: the one last drawn may be a
+/// frame behind), with the controller as first read for the frame `key`
+/// (all that is placed in a frame from one reading), the room turned into
+/// the world by `turn` (the title's heading: [`title_turn`]).
+pub fn hand_at(side: usize, start: [f32; 3], camera: Option<[f32; 3]>, key: Option<i64>, turn: f32) -> Option<([f32; 3], [[f32; 3]; 3])> {
+    controller_turned(start, read_for(side, key)?, camera, turn)
+}
+
+/// The title's heading the room is turned by, as last given (radians).
+pub fn title_turn() -> Option<f32> {
+    head::title_turn()
 }
 
 /// The left controller in the world, as [`hand`] the right.
 pub fn left_hand(start: [f32; 3]) -> Option<([f32; 3], [[f32; 3]; 3])> {
-    controller(start, pad::aim_left()?)
+    controller(start, pad::aim_left()?, super::sixdof::last_camera())
 }
 
-fn controller(
+fn controller_turned(
     start: [f32; 3],
     (aim, head_then): (openxr::Posef, openxr::Posef),
+    camera: Option<[f32; 3]>,
+    turn: f32,
 ) -> Option<([f32; 3], [[f32; 3]; 3])> {
     let settings = super::settings();
     if !settings.hands
@@ -204,7 +248,6 @@ fn controller(
     {
         return None;
     }
-    let turn = head::title_turn()?;
     let q = aim.orientation;
     let (ahead, right) = (head::forward(q), head::right(q));
     // Up in the room: right across ahead.
@@ -222,7 +265,7 @@ fn controller(
     // From the camera drawn from (the one given, moved by the head), not
     // `start`: above it, and aside while aiming down the sights. Not if
     // further apart than that (a camera of another view).
-    if let Some(world) = super::sixdof::last_camera() {
+    if let Some(world) = camera {
         let apart = [world[0] - start[0], world[1] - start[1], world[2] - start[2]];
         if length(apart) < 1.0 {
             for (o, a) in offset.iter_mut().zip(apart) {

@@ -75,6 +75,9 @@ pub(crate) fn last_rays() -> Option<[[f32; 3]; 4]> {
     *LAST.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The player's frame when the title's aim was last taken ([`LAST`]).
+static LAST_FRAME: std::sync::Mutex<Option<crate::arms::Frame>> = std::sync::Mutex::new(None);
+
 /// The title's level camera and the right controller, in the world: the
 /// camera's place and axes (ahead, left, up), the controller's place and
 /// axes (ahead, left, up).
@@ -98,14 +101,60 @@ pub(crate) fn hold() -> Option<Hold> {
     if seated() {
         return None;
     }
-    let [o, along, _, _] = last_rays()?;
+    let [mut o, mut along, _, _] = last_rays()?;
+    // The camera kept with the player since its aim was taken (it may be
+    // a frame behind what is placed now: walking, running).
+    if let (Some(then), Some(now)) = (*LAST_FRAME.lock().unwrap_or_else(|e| e.into_inner()), crate::arms::player_frame()) {
+        o = crate::arms::carry_place(o, &then, &now);
+        along = crate::arms::carry_place(along, &then, &now);
+    }
     let f = unit(sub(along, o))?;
     let l = unit(cross([0.0, 0.0, 1.0], f))?;
     let u = cross(f, l);
-    let (hand, controller) = larp_gpu::vr::aim::hand(o)?;
-    let left = larp_gpu::vr::aim::left_hand(o);
+    // The controllers as first read in this frame of the title's (from the
+    // camera), for all of it: what is attached to a hand (placed first)
+    // and the arms (posed later) from the same reading.
+    let mark = frame_mark();
+    // The camera last drawn from, carried along with the player since it
+    // was first seen (what is attached is placed before this frame's is
+    // given).
+    let camera = larp_gpu::vr::aim::drawn_camera().map(|c| {
+        let now = crate::arms::player_frame();
+        let mut seen = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+        match (*seen, now) {
+            (Some((was, Some(then))), Some(now)) if was == c => crate::arms::carry_place(c, &then, &now),
+            (Some((was, None)), _) if was == c => c,
+            _ => {
+                *seen = Some((c, now));
+                c
+            }
+        }
+    });
+    // The title's heading, turned with the player since first seen (it may
+    // be a frame behind as the player turns).
+    let turn = larp_gpu::vr::aim::title_turn().map(|t| {
+        let now = crate::arms::player_frame();
+        let yaw = |f: &crate::arms::Frame| f.0[0][1].atan2(f.0[0][0]);
+        let mut seen = TURN_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        match (*seen, now) {
+            (Some((was, Some(then))), Some(now)) if was.to_bits() == t.to_bits() => t + (yaw(&now) - yaw(&then)),
+            (Some((was, None)), _) if was.to_bits() == t.to_bits() => t,
+            _ => {
+                *seen = Some((t, now));
+                t
+            }
+        }
+    })?;
+    let (hand, controller) = larp_gpu::vr::aim::hand_at(0, o, camera, mark, turn)?;
+    let left = larp_gpu::vr::aim::hand_at(1, o, camera, mark, turn);
     Some(Hold { eye: o, camera: [f, l, u], hand, controller, left })
 }
+
+/// The title's heading as first seen, and the player's frame then.
+static TURN_SEEN: std::sync::Mutex<Option<(f32, Option<crate::arms::Frame>)>> = std::sync::Mutex::new(None);
+
+/// The camera last drawn from as first seen, and the player's frame then.
+static DRAWN: std::sync::Mutex<Option<([f32; 3], Option<crate::arms::Frame>)>> = std::sync::Mutex::new(None);
 
 /// Whether the player is in a vehicle, as the seat was last read (at most
 /// 100 ms ago: [`hold`] is asked for every skeleton and attachment drawn).
@@ -129,6 +178,17 @@ fn ray(start: [f32; 3], end: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
     larp_gpu::vr::aim::ray(start, end)
 }
 
+/// Which frame of the title's it is: the count its clocks' update keeps,
+/// once a frame (title+0x7446270, an `i64`; `larp-game`'s `GameTimer`).
+pub(crate) fn frame_mark() -> Option<i64> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    let mut b = Vec::with_capacity(8);
+    (crate::vehicle::copy_out((base + 0x744_6270) as u64, 8, &mut b) == 8).then(|| i64::from_le_bytes(b.try_into().unwrap_or([0; 8])))
+}
+
 /// The world place of a packed place (its last lane's sector counts).
 pub(crate) fn unpack(p: [f32; 4]) -> [f32; 3] {
     unpacked(p)
@@ -139,7 +199,8 @@ pub(crate) fn unpack(p: [f32; 4]) -> [f32; 3] {
 /// entity attached within reach in front of the title's camera) carried
 /// with the right hand as `arms` posed it (turned as the hand was, kept as
 /// far from it); without a posed hand, turned from the camera onto the right
-/// controller and put at it.
+/// controller and put at it. What is worn on a wrist (`arms::worn_on`) is
+/// carried with its hand as posed.
 pub fn gun_placed(entity: usize, out: *mut [[f32; 4]; 4]) {
     if out.is_null() || !crate::firstperson::on_player() {
         return;
@@ -163,6 +224,9 @@ pub fn gun_placed(entity: usize, out: *mut [[f32; 4]; 4]) {
     let handle = unsafe { ((entity + 0x9c) as *const u32).read_unaligned() };
     let attachment = attachment(handle);
     if !attachment.is_some_and(|a| crate::arms::in_hand(a.1)) {
+        if let Some(a) = attachment {
+            worn(out, &rows, place, a);
+        }
         return;
     }
     larp_gpu::vr::aim::holding();
@@ -225,6 +289,8 @@ pub fn gun_placed(entity: usize, out: *mut [[f32; 4]; 4]) {
             *row = [r[0], r[1], r[2], row[3]];
         }
         new_place = add(hold.hand, add(add(scale(cf, kept[0]), scale(cl, kept[1])), scale(cu, kept[2])));
+        let given = [xyz(turned[0]), xyz(turned[1]), xyz(turned[2]), new_place];
+        *GUN_GIVEN.lock().unwrap_or_else(|e| e.into_inner()) = Some((now_ms(), given, local, kept));
     }
     turned[3] = packed_like(new_place, rows[3]);
     if !turned.iter().flat_map(|r| r[..3].iter()).all(|c| c.is_finite()) {
@@ -260,6 +326,81 @@ pub fn gun_placed(entity: usize, out: *mut [[f32; 4]; 4]) {
         );
     }
 }
+
+/// Something attached to `a`'s bone (parent, bone, own bone), at `rows`
+/// (`place` in the world): if it is the player's and worn on a wrist,
+/// carried with that hand as posed.
+fn worn(out: *mut [[f32; 4]; 4], rows: &[[f32; 4]; 4], place: [f32; 3], a: (u32, i16, i16)) {
+    // The player's, or by a hand as the title has it (on what draws the
+    // player's arms, say).
+    let player = crate::vehicle::local_player().and_then(|p| read_u32(p + 0x9c));
+    let from_hands = [0, 1].map(|s| crate::arms::moved(s).map(|m| { let d = sub(place, m.was); dot(d, d).sqrt() }));
+    if player != Some(a.0) && !from_hands.iter().flatten().any(|&d| d < 0.12) {
+        return;
+    }
+    let side = crate::arms::worn_on(a.1, place);
+    let m = side.and_then(crate::arms::moved);
+    let mut told = WORN_TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if !told.contains(&(a.1, m.is_some())) && told.len() < 32 {
+        told.push((a.1, m.is_some()));
+        tracing::info!(
+            players = player == Some(a.0),
+            bone = a.1,
+            own_bone = a.2,
+            ?side,
+            carried = m.is_some(),
+            ?from_hands,
+            "aim target: something of the player's attached (worn on a wrist: carried with the hand)"
+        );
+    }
+    drop(told);
+    let Some(m) = m else {
+        return;
+    };
+    // Already by the hand as posed (its bone moved, `arms::bone_got`): not
+    // again.
+    if dot(sub(place, m.now), sub(place, m.now)) < dot(sub(place, m.was), sub(place, m.was)) {
+        return;
+    }
+    let turn = |v: [f32; 3]| add(add(scale(m.turn[0], v[0]), scale(m.turn[1], v[1])), scale(m.turn[2], v[2]));
+    let mut turned = *rows;
+    for row in turned.iter_mut().take(3) {
+        let r = turn(xyz(*row));
+        *row = [r[0], r[1], r[2], row[3]];
+    }
+    turned[3] = packed_like(add(m.now, turn(sub(place, m.was))), rows[3]);
+    if !turned.iter().flat_map(|r| r[..3].iter()).all(|c| c.is_finite()) {
+        return;
+    }
+    // SAFETY: the title's matrix, just written by its function on this
+    // thread (as in `gun_placed`).
+    unsafe { out.write_unaligned(turned) };
+}
+
+/// The gun as last placed on the controller: when, its axes and place
+/// (world), its axes in the controller's (ahead, left, up), and its place
+/// from it.
+#[allow(clippy::type_complexity)]
+static GUN_GIVEN: std::sync::Mutex<Option<(u64, [[f32; 3]; 4], [[f32; 3]; 3], [f32; 3])>> = std::sync::Mutex::new(None);
+
+/// The gun as last placed (axes and place, world) and as it would be
+/// placed now, from the controller as it is now: for it to be put right
+/// when drawn (`arms`), the controller and the title's heading having moved
+/// on since.
+pub(crate) fn gun_given() -> Option<([[f32; 3]; 4], [[f32; 3]; 4])> {
+    let (at, given, local, kept) = (*GUN_GIVEN.lock().unwrap_or_else(|e| e.into_inner()))?;
+    if now_ms().saturating_sub(at) > 100 {
+        return None;
+    }
+    let hold = hold()?;
+    let [cf, cl, cu] = hold.controller;
+    let along = |v: [f32; 3]| add(add(scale(cf, v[0]), scale(cl, v[1])), scale(cu, v[2]));
+    Some((given, [along(local[0]), along(local[1]), along(local[2]), add(hold.hand, along(kept))]))
+}
+
+/// For the log: the bones the player's attachments hang from, told (and
+/// whether carried).
+static WORN_TOLD: std::sync::Mutex<Vec<(i16, bool)>> = std::sync::Mutex::new(Vec::new());
 
 /// Which of the gun's rows is its barrel and which its up, and their signs:
 /// the title's guns' own (the first row the barrel, the third up), unless
@@ -759,6 +900,7 @@ fn turn_frame(this: usize) {
         TURNED.store(now_ms(), Ordering::Release);
         TURNS.fetch_add(1, Ordering::Relaxed);
         *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some([o, along, from, to]);
+        *LAST_FRAME.lock().unwrap_or_else(|e| e.into_inner()) = crate::arms::player_frame();
     }
 }
 
@@ -798,6 +940,7 @@ fn moved(
     let ray = ray(o, t);
     if let Some((from, to)) = ray {
         *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some([o, t, from, to]);
+        *LAST_FRAME.lock().unwrap_or_else(|e| e.into_inner()) = crate::arms::player_frame();
     }
     ray
 }
