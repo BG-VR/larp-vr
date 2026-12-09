@@ -48,7 +48,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |
 |---|---|---|---|
-| `LARP_RESOLUTION` | `<WxH>`, `4k`/`2160p`, `1440p`, `1080p`, `936p`, `720p` | title default | Selects the output size at startup (`3840x2160`, `2560x1440`, `1920x1080`, `1664x936`, `1280x720`; lowers Series X VRAM usage below 4K while auto-patching the UI pool). On retail build 1.0.2.1, `3440x1440` and `5120x1440` enable native ultrawide output. `LARP_NATIVE_OUTPUT` and `LARP_NATIVE_SIZE` take precedence, in that order. |
+| `LARP_RESOLUTION` | `<WxH>`, `4k`/`2160p`, `1440p`, `1080p`, `936p`, `720p` | title default | Selects the output size at startup (`3840x2160`, `2560x1440`, `1920x1080`, `1664x936`, `1280x720`; lowers Series X VRAM usage below 4K while auto-patching the UI pool). On retail build 1.0.2.1, `3440x1440` and `5120x1440` enable native ultrawide output (a wider horizontal field of view; with VR `immersive`, more of your view drawn by the game). `LARP_NATIVE_OUTPUT` and `LARP_NATIVE_SIZE` take precedence, in that order. |
 | `LARP_DISPLAY_MODE` | `windowed`, `borderless` (`fullscreen`/`exclusive`/`borderless-fullscreen` also accepted, all as borderless) | `windowed` | Enters borderless — a frameless window covering its monitor — at startup. `fullscreen` is not a separate exclusive mode: it posts the same borderless switch as `borderless`. |
 | `LARP_FRAME_RATE` | `30`, `40`, `60`, or `<1..1000>` | unset (title's own) | Frame-rate cap the title aims for (the frame interval it asks for and the least step of its game clock). Wins over `settings.ini`. |
 | `LARP_NO_TEARING` | `1`, `on`, `true` | unset (off) | Disables `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` and `DXGI_PRESENT_ALLOW_TEARING` even when the OS/driver supports them. Use when focused borderless/direct-flip presentation shows a tear band; leave unset when relying on VRR. Does not change the frame-rate cap. |
@@ -96,6 +96,39 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_FIRST_PERSON` | `0`, `1` | `0` | The title's own first-person view (also the `F10` `first_person` row and `F7` in game). Game build 1.0.2.1 only. |
 | `LARP_PERF_OVERLAY` | `mini` or `small` (small panel); `1`, `medium` or any other value (medium panel); `0`, `off` or blank (no panel) | off | Shows the performance panel (frame rate/time and the layer's counters) from the start; `F9` toggles it in game. Case and surrounding spaces are ignored. Set, it fixes the `F10` menu's start panel row. |
 | `LARP_STRETCH` | `0`, `1` | `0` (off) | `1` stretches the picture to the window instead of keeping its aspect with black letter/pillar-box bars on non-16:9 windows. |
+
+### VR Output (see [vr.md](vr.md))
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `LARP_VR` | `0`, `1` | `0` | Shows the finished picture (game, HUD, menus) on a big virtual screen in an OpenXR headset. Needs `openxr_loader.dll` beside `larp.exe` and the headset runtime (Link, SteamVR, Virtual Desktop) running. `F11` recentres the screen. Any failure leaves VR off and the window as before. Turns larp's own frame generation off. |
+| `LARP_VR_DISTANCE` | metres, `0.5..50` | `3.0` | Distance from the eyes to the screen. |
+| `LARP_VR_SCREEN_WIDTH` | metres, `0.25..100` | `4.0` | Screen width (the defaults fill about 67 degrees of view). |
+| `LARP_VR_CURVED` | `0`, `1` | `1` | Curved screen where the runtime supports cylinder layers; `0` for flat. |
+| `LARP_VR_FOLLOW` | `0`, `1` | `0` | `1` fixes the screen to the head instead of the room. |
+| `LARP_VR_HEIGHT` | metres, `-5..5` | `0` | Raises or lowers the screen from eye height. |
+| `LARP_VR_MODE` | `screen`, `immersive` | `immersive` | The mode at start; `Ctrl+F11` switches while playing. `screen`: the virtual screen (3D like a 3D film when depth is available). `immersive`: the picture fills the headset at the game's field of view and true scale, and your head turns the game's camera (build 1.0.2.1). Both need an upscaler on for depth (below). |
+| `LARP_VR_3D` | `0`, `1` | `1` | Makes a separate picture for each eye from the game's depth buffer. Depth is only there while an upscaler (DLSS, FSR or DittoSR super resolution, any quality) is on in `F10`; without it the picture stays flat. |
+| `LARP_VR_3D_STRENGTH` | `0..3` | `1` | `screen` mode: how much depth (1 = up to 3% of the screen width between the eyes for far scenery). |
+| `LARP_VR_CONVERGENCE` | game metres, `0.5..100` | `5` | `screen` mode: what distance in the game sits in the screen's plane; nearer pops out, farther goes behind. |
+| `LARP_VR_DEPTH` | `0.1..4` | `1` | `immersive` mode: depth times true scale; more makes the world feel smaller and nearer. |
+| `LARP_VR_HUD` | `panel`, `world` | `panel` | `immersive` mode: the HUD at the screen's edges and corners, and whole menus, on a floating see-through panel, markers left on the scene (`panel`); or all of it left in the scene (`world`). |
+| `LARP_VR_HUD_FOLLOW` | `room`, `lazy`, `head` | `room` | `immersive` mode, panel: fixed, level, where you faced at the last `F11` (`room`); stays put until you turn well away, then glides back in front (`lazy`); fixed to the head (`head`). |
+| `LARP_VR_HUD_DISTANCE` | metres, `0.5..50` | `1.5` | `immersive` mode: how far away the HUD floats. |
+| `LARP_VR_HUD_WIDTH` | metres, `0.2..20` | `1.3` | `immersive` mode, panel: its width. |
+| `LARP_VR_HUD_HEIGHT` | metres, `-2..2` | `-0.1` | `immersive` mode, panel: up (+) or down (-) from eye level. |
+| `LARP_VR_HEAD_LOOK` | `0`, `1` | `1` | `immersive` mode: your head turns the game's camera (heading and pitch, one to one; in a vehicle, relative to it). `0` keeps the camera on the stick / mouse only. |
+| `LARP_VR_FOV` | `auto`, `game`, degrees `40..140` | `auto` | `immersive` mode: the game camera's own vertical field of view, widened to the headset's (`auto`, plus 10 degrees) or to these degrees, while `immersive` is shown (build 1.0.2.1). `game` keeps the game's. |
+| `LARP_VR_6DOF` | `1`, `picture`, `0` | `1` | `immersive` mode: head position (leaning, ducking) moves the game's own camera (`1`, build 1.0.2.1) or the view rebuilt from the picture (`picture`). |
+| `LARP_VR_6DOF_LIMIT` | metres, `0.05..2` | `1` / `0.5` | `immersive` mode: how far from the last recentre head position counts (default `1` with the camera, `0.5` from the picture). |
+| `LARP_VR_EYE_SCALE` | `0.3..1.5` | `0.7` | `immersive` mode: each eye's drawing, times the runtime's recommended size. |
+| `LARP_VR_RECENTER_DELAY` | seconds, `0..10` | `3` | `F11` recentres after this countdown (a beep each second). |
+| `LARP_VR_STEREO` | `depth`, `hybrid`, `alternate`, `pairs` | `depth` | `immersive` mode: `depth` makes both eyes from each frame's depth. The others have the game draw each eye in turn by moving its camera (build 1.0.2.1): `hybrid` shows each eye the newest frame with gaps from its own last, `alternate` only its own; `pairs` (experimental) holds the game's clocks still for the right eye's frame, so both eyes show the same moment. |
+| `LARP_VR_CONTROLLERS` | `0`, `1` | `1` | VR: the headset's controllers are the game's gamepad (pad slot 0, connected from the start), with rumble. Steam Frame controllers have every Xbox control in place; Touch-style ones have no d-pad or View. Rebind in SteamVR. See `docs/vr.md`. |
+| `LARP_VR_HANDS` | `0`, `1` | `1` | Experimental. VR `immersive` first person with the controllers as the pad: hands and gun on the controllers, shots and the crosshair along the right controller. See `docs/vr.md`. |
+| `LARP_VR_FILL` | `0`, `1` | `1` | `immersive` mode: the parts of your view outside the game's picture show what it last showed there (dimmed) instead of black. |
+| `LARP_VR_FILL_DIM` | `0..1` | `0.6` | `immersive` mode: brightness of that fill. |
+| `LARP_VR_PREDICT` | `1`, `move`, `0` | `0` | `immersive` mode: between the game's frames, the eyes are drawn from where its camera will be by then (its speed and turn rate over the last few frames, your head's motion left out), so the game's own camera motion stays smooth at a low frame rate. Off in a vehicle. `move`: place only, no turns. |
+| `LARP_VR_PREDICT_MAX` | seconds, `0..0.25` | `0.1` | `immersive` mode: the farthest ahead it predicts. |
 
 ### Audio
 | Variable | Values | Default | Description |

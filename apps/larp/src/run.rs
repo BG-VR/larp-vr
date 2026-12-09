@@ -758,15 +758,14 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
 /// The prompt style `LARP_PROMPTS=auto` picks, once at start: key caps when
 /// mouse & keyboard is asked for (`LARP_CONTROLS=mnk`) or no controller is
 /// connected, PlayStation symbols for a DualSense/DS4, else the stock Xbox
-/// prompts (`None`).
+/// prompts (`None`). The VR headset's controllers, when they are the
+/// game's gamepad (`LARP_VR_CONTROLLERS`), are an Xbox pad's controls.
 fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
     use larp_hle::modules::gameinput::{self, mouse::ControlsMode};
     let mode = gameinput::mouse::controls_mode();
-    let style = pick_prompt_style(
-        mode,
-        gameinput::playstation_pad_present,
-        gameinput::xinput_pad_present,
-    );
+    let style = pick_prompt_style(mode, gameinput::playstation_pad_present, || {
+        larp_hle::vr::pad::wanted() || gameinput::xinput_pad_present()
+    });
     tracing::info!(
         controls = match mode {
             ControlsMode::Mnk => "mnk",

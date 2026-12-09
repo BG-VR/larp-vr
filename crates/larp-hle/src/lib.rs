@@ -28,6 +28,8 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod aimtarget;
+pub mod arms;
 pub mod firstperson;
 mod host;
 pub mod mousehook;
@@ -49,6 +51,7 @@ pub use larp_gpu::cardzones;
 pub use larp_gpu::dlss;
 pub use larp_gpu::dlssfg;
 pub use larp_gpu::mfg;
+pub use larp_gpu::vr;
 pub use larp_gpu::ffx;
 pub use larp_gpu::fsr;
 pub use larp_gpu::sharpen;

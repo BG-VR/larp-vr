@@ -124,7 +124,7 @@ fn bytes(base: usize, rva: usize, n: usize) -> Vec<u8> {
 
 /// Whether the direct 1:1 mouse camera hook is installed (`LARP_MOUSE_CAMERA=direct`).
 pub fn active() -> bool {
-    BASE.load(Ordering::Acquire) != 0
+    *WANTED && BASE.load(Ordering::Acquire) != 0
 }
 
 /// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
@@ -146,7 +146,7 @@ fn cached_radial_wheel_active() -> bool {
 
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
-    if BASE.load(Ordering::Relaxed) != 0 {
+    if active() {
         CAM_DX.fetch_add(dx, Ordering::Relaxed);
         CAM_DY.fetch_add(dy, Ordering::Relaxed);
     }
@@ -162,7 +162,7 @@ pub fn clear_motion() {
 /// title asked for the camera lately, and no weapon / radio wheel is open.
 /// Otherwise the mouse goes to the right stick.
 pub fn camera_live() -> bool {
-    if BASE.load(Ordering::Relaxed) == 0 || mouse::right_stick_mouse_active() {
+    if !active() || mouse::right_stick_mouse_active() {
         return false;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
@@ -205,6 +205,16 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
+    // The headset's turn (`LARP_VR_MODE=immersive`), one to one.
+    if let Some((dh, dp)) = larp_gpu::vr::take_head_look(block as usize) {
+        let _ = std::panic::catch_unwind(|| {
+            // SAFETY: as for the mouse below.
+            unsafe { add_look(block, dh, dp) };
+        });
+    }
+    if !*WANTED {
+        return;
+    }
     if !mouse::mouse_captured() {
         clear_motion();
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
@@ -219,7 +229,6 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
-        let base = BASE.load(Ordering::Relaxed);
         let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
         let invert_y = mouse::look_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
@@ -233,19 +242,38 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             // (-heading), the mouse up (-dy) raises the pitch.
             let dh = -(dx as f32) * sens * sx;
             let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
-            let heading_ptr = (block as *mut u8).cast::<f32>();
-            let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
-            let cur_h = heading_ptr.read_unaligned();
-            let cur_p = pitch_ptr.read_unaligned();
-            heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
-            pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
-            // The block's "looked lately" fields, as a stick that moved.
+            add_look(block, dh, dp);
+        }
+    });
+}
+
+/// Adds `(dh, dp)` radians to the look deltas of `block`, and marks it
+/// looked at lately, as a stick that moved (for a turn worth the name).
+///
+/// # Safety
+/// `block` is the live `LookInputBlock` whose callee just filled
+/// `+0x00..+0x38`, and the hook is installed ([`BASE`]).
+unsafe fn add_look(block: u64, dh: f32, dp: f32) {
+    if !(dh.is_finite() && dp.is_finite()) {
+        return;
+    }
+    let base = BASE.load(Ordering::Relaxed);
+    // SAFETY: the caller's promise; `base + ENGINE_TIME_MS` lies inside
+    // mapped `.data`.
+    unsafe {
+        let heading_ptr = (block as *mut u8).cast::<f32>();
+        let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
+        let cur_h = heading_ptr.read_unaligned();
+        let cur_p = pitch_ptr.read_unaligned();
+        heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
+        pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
+        if dh.abs() + dp.abs() > 1e-5 && base != 0 {
             let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
             (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
             (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
             (block as *mut u8).add(0x94).write(1);
         }
-    });
+    }
 }
 
 /// Whether the HUD component `hash` is shown, from the HUD manager's sorted
@@ -338,7 +366,8 @@ pub fn is_radial_wheel_active() -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
-    if !*WANTED {
+    let head = larp_gpu::vr::head_look_asked();
+    if !*WANTED && !head {
         return;
     }
     let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
@@ -358,12 +387,19 @@ pub unsafe fn install(base: usize) {
     };
     AFTER.store(stub, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
+    if head {
+        // VR immersive: the title's full-screen select overlay on the
+        // interface panel whole.
+        larp_gpu::vr::whole_interface_from(is_radial_wheel_active);
+    }
     // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => tracing::info!(
             at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
             radians_per_count = *CAMERA_SENS,
-            "mouse camera: direct 1:1 camera hook installed (LARP_MOUSE_CAMERA=direct)"
+            mouse = *WANTED,
+            headset = head,
+            "look hook installed (LARP_MOUSE_CAMERA=direct: the mouse; LARP_VR_MODE=immersive: the headset)"
         ),
         Err(e) => {
             BASE.store(0, Ordering::Release);
