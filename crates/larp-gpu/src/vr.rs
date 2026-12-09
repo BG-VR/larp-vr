@@ -121,6 +121,15 @@ pub fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
 
+/// Whether the title's depth of field is taken out (`crate::dof`): whenever
+/// VR is asked for (`LARP_VR`, so before the headset's session and also
+/// without one: the replacements are read at the start). In a headset its
+/// blur does not follow the eye: nearby objects such as the hands blur while
+/// you look straight at them.
+pub(crate) fn depth_of_field_off() -> bool {
+    enabled()
+}
+
 /// Whether the two eyes are made from depth: VR on and `LARP_VR_3D` not off.
 pub fn stereo() -> bool {
     active() && settings().three_d
