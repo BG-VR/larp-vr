@@ -1051,6 +1051,9 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
         list.note_op(|| format!("wait (ours, before the exposure histograms' sums): global {}", EXPOSURE_WAIT.text()));
         other_barrier(list);
     }
+    // (With device-removed data on: the report names this barrier as the layer's.)
+    #[cfg(not(feature = "diagnostics"))]
+    list.note_own("layer: wait before the exposure histograms' sums (LARP_EXPOSURE_WAIT)");
     record(&list.list7, &[EXPOSURE_WAIT], &[]);
 }
 
