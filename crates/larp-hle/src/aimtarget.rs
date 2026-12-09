@@ -441,6 +441,19 @@ fn learn_gun(rows: &[[f32; 4]; 4], ahead: [f32; 3], up: [f32; 3]) {
             }
         }
     }
+    // The title's lowered hold (a gun carried, not aimed) points its barrel
+    // at the ground, which puts the gun's up along the camera's ahead: the
+    // rows of a hold down the sights with barrel and up swapped. A
+    // candidate that swaps the known axes while their barrel points down is
+    // that hold, not another gun's axes.
+    let known = *GUN_AXES.lock().unwrap_or_else(|e| e.into_inner());
+    if let (Some((b, _, v, _)), Some((kb, ks, kv, _))) = (seen, known)
+        && b == kv
+        && v == kb
+        && row(kb).is_some_and(|r| dot(scale(r, ks), up) < -0.5)
+    {
+        seen = None;
+    }
     let now = now_ms();
     let steady = {
         let mut held = GUN_AXES_SEEN.lock().unwrap_or_else(|e| e.into_inner());
