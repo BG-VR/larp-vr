@@ -2315,6 +2315,8 @@ pub(super) fn host_is_intel() -> bool {
 /// and Intel under Wine, where the programs go to vkd3d-proton and ANV) has none, and its
 /// translations are what they were without them.
 pub const INTEL_COMMITTED_GUARD: u8 = 1;
+/// See [`table_atomics`].
+pub const INTEL_TABLE_ATOMICS: u8 = 2;
 
 /// What is asked of an Intel form by its variable: `1` on whatever the host, `0` off, unset
 /// by the host (an Intel card, not under Wine).
@@ -2348,11 +2350,13 @@ pub fn intel_forms() -> u8 {
     if let Some(forms) = TEST_INTEL_FORMS.get() {
         return forms;
     }
-    static ASKED: std::sync::OnceLock<[Option<bool>; 1]> = std::sync::OnceLock::new();
-    let asked = ASKED.get_or_init(|| [intel_form_asked("LARP_COMMITTED_GUARD")]);
+    static ASKED: std::sync::OnceLock<[Option<bool>; 2]> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| {
+        [intel_form_asked("LARP_COMMITTED_GUARD"), intel_form_asked("LARP_TABLE_ATOMICS")]
+    });
     let (intel, wine) = (host_is_intel(), super::on_wine());
     let mut forms = 0;
-    for (bit, asked) in [INTEL_COMMITTED_GUARD].into_iter().zip(asked) {
+    for (bit, asked) in [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS].into_iter().zip(asked) {
         if intel_form_for(*asked, intel, wine) {
             forms |= bit;
         }
@@ -2369,6 +2373,16 @@ pub fn intel_forms() -> u8 {
 /// by MaxiMaster3557 (cnf-larp-arc-b580 `55edfe65`).
 pub(super) fn committed_guard() -> bool {
     intel_forms() & INTEL_COMMITTED_GUARD != 0
+}
+
+/// `LARP_TABLE_ATOMICS` ([`INTEL_TABLE_ATOMICS`]): a `buffer_atomic_*` through a view bound
+/// through a descriptor table is a typed atomic where the host's table of strides marks the
+/// slot's view as one of a 32-bit integer format, as it already is everywhere for a view the
+/// program picks from the heap. The host (`larp-gpu` `descriptor/host.rs`) keeps the table's
+/// words for every slot a table's view can be in while this is on. Ported from
+/// MaxiMaster3557's cnf-larp-arc-b580 `4222c580`.
+pub fn table_atomics() -> bool {
+    intel_forms() & INTEL_TABLE_ATOMICS != 0
 }
 
 /// `LARP_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD
@@ -10285,7 +10299,7 @@ impl<'a> Lower<'a> {
     /// current block, without the bits that say more of the view
     /// ([`super::shader::VIEW_STRIDE_BITS`]).
     fn slot_stride(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let word = self.slot_word(src)?;
+        let word = self.slot_word(src, false)?;
         Ok(word.map(|word| {
             let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
             self.s.m.bin(self.cur, Bin::And, word, bits)
@@ -10297,7 +10311,7 @@ impl<'a> Lower<'a> {
     /// [`Self::slot_stride`] reads the host's table (`None`: a view the
     /// program does not pick from the heap).
     fn integer_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
-        let Some(word) = self.slot_word(src)? else {
+        let Some(word) = self.slot_word(src, false)? else {
             return Ok(None);
         };
         let c = self.cur;
@@ -10310,32 +10324,15 @@ impl<'a> Lower<'a> {
         Ok(Some((int, signed)))
     }
 
-    /// The host's dword for the buffer view `src` names, if the program
-    /// picks it from the view heap: its stride and kind
-    /// ([`super::shader::SLOT_STRIDES`]), in the current block.
-    fn slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let Source::Loaded { load, first } = src else {
-            return Ok(None);
-        };
-        let heap = self
-            .scalar
-            .get(load)
-            .and_then(|a| self.x.native.layout.get(a.param))
-            .is_some_and(|p| p.root == RootType::ResourceHeap);
-        if !heap {
-            return Ok(None);
-        }
-        let key = (self.cur, *load, *first);
-        if let Some(&v) = self.strides.get(&key) {
-            return Ok(Some(v));
-        }
+    /// The dword of the host's table of element strides and view flags at
+    /// heap slot `index` ([`super::shader::SLOT_STRIDES`]), in the current block.
+    fn stride_at(&mut self, index: V) -> V {
         let c = self.cur;
-        let slot = self.heap_index(*load, *first, false)?;
         // Inside the table whatever the index (lanes that do not run
         // compute one too): a root view has no bounds of its own.
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
         let i32t = self.s.t.i32;
-        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
         let h = self.s.root_srv_handle(super::shader::SLOT_STRIDES);
@@ -10351,8 +10348,58 @@ impl<'a> Lower<'a> {
             &[h, byte, iu, mask, align],
         );
         let f = self.s.m.extract(c, r, 0);
-        let v = self.as_int(f);
-        self.strides.insert(key, v);
+        self.as_int(f)
+    }
+
+    /// The host's dword for the buffer view `src` names: its stride and kind
+    /// ([`super::shader::SLOT_STRIDES`]), in the current block.
+    ///
+    /// With `tables == false`: only views picked from `ResourceHeap` (for
+    /// structured load/store stride and d16 integer views).
+    /// With `tables == true`: also views loaded through descriptor tables
+    /// (`RootType::Table`, phi/select/lane forms; `0` when an entry names bytes
+    /// directly in the heap view), for `buffer_atomic_*` typed-view dispatch.
+    fn slot_word(&mut self, src: &Source, tables: bool) -> Result<Option<V>, Why> {
+        let index = match src {
+            Source::Built { .. } | Source::Constant(_) => return Ok(None),
+            Source::Loaded { load, first } => {
+                let wanted = self
+                    .scalar
+                    .get(load)
+                    .and_then(|a| self.x.native.layout.get(a.param))
+                    .is_some_and(|p| {
+                        p.root == RootType::ResourceHeap || (tables && p.root == RootType::Table)
+                    });
+                if !wanted {
+                    return Ok(None);
+                }
+                let key = (self.cur, *load, *first);
+                if let Some(&v) = self.strides.get(&key) {
+                    return Ok(Some(v));
+                }
+                let index = self.heap_index(*load, *first, false)?;
+                let mut v = self.stride_at(index);
+                if tables && self.through_tables(src, false) {
+                    let (in_heap, _, _) = self.in_heap(index);
+                    let zero = self.s.m.i32(0);
+                    v = self.s.m.select(self.cur, in_heap, zero, v);
+                }
+                self.strides.insert(key, v);
+                return Ok(Some(v));
+            }
+            _ if !tables => return Ok(None),
+            Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8)?,
+            Source::Select { scc, args } => self.select_index(*scc, args, false)?,
+            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
+                self.lane_heap_index(src, false)?
+            }
+        };
+        let mut v = self.stride_at(index);
+        if self.through_tables(src, false) {
+            let (in_heap, _, _) = self.in_heap(index);
+            let zero = self.s.m.i32(0);
+            v = self.s.m.select(self.cur, in_heap, zero, v);
+        }
         Ok(Some(v))
     }
 
@@ -14628,15 +14675,45 @@ impl<'a> Lower<'a> {
             // In Descriptor: TypedBuffer"). Through such a view the atomic
             // is a typed one at the element, the byte over 4; through any
             // other it stays raw.
-            let typed_view = match (heap_stride, self.integer_view(src)?) {
-                (Some(stride), Some((int, signed))) => {
+            //
+            // With [`table_atomics`] (an Intel card under Windows) so is a
+            // view bound through a descriptor table (the exposure histograms'
+            // `214cae4f6e1ef745`: Intel's Xe2 driver drops the bins from 64 on
+            // through the raw access), by the word of the host's table at the
+            // slot the handle is made from, the host keeping `SLOT_SHIFTS` 0
+            // for such a view.
+            let typed_view = if !table_atomics() {
+                match (heap_stride, self.integer_view(src)?) {
+                    (Some(stride), Some((int, signed))) => {
+                        let four = self.s.m.i32(4);
+                        let by_four = self.s.m.cmp(c, pred::EQ, stride, four);
+                        let typed = self.s.m.bin(c, Bin::And, int, by_four);
+                        let two = self.s.m.i32(2);
+                        Some((typed, signed, self.s.m.bin(c, Bin::LShr, off, two)))
+                    }
+                    _ => None,
+                }
+            } else {
+              match self.slot_word(src, true)? {
+                Some(word) => {
+                    let c = self.cur;
+                    let zero = self.s.m.i32(0);
                     let four = self.s.m.i32(4);
+                    let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+                    let stride = self.s.m.bin(c, Bin::And, word, bits);
                     let by_four = self.s.m.cmp(c, pred::EQ, stride, four);
+                    let int_bit = self.s.m.i32(super::shader::VIEW_INTEGER);
+                    let int_masked = self.s.m.bin(c, Bin::And, word, int_bit);
+                    let int = self.s.m.cmp(c, pred::NE, int_masked, zero);
+                    let signed_bit = self.s.m.i32(super::shader::VIEW_SIGNED);
+                    let signed_masked = self.s.m.bin(c, Bin::And, word, signed_bit);
+                    let signed = self.s.m.cmp(c, pred::NE, signed_masked, zero);
                     let typed = self.s.m.bin(c, Bin::And, int, by_four);
                     let two = self.s.m.i32(2);
                     Some((typed, signed, self.s.m.bin(c, Bin::LShr, off, two)))
                 }
-                _ => None,
+                None => None,
+              }
             };
             let at = self.begin_guarded(guard);
             let r = match typed_view {
