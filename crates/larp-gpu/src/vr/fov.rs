@@ -37,9 +37,34 @@ static UNMATCHED: AtomicU64 = AtomicU64::new(0);
 static HEADSET: AtomicU32 = AtomicU32::new(0);
 /// The image's base, for the log.
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// Whether larp widened at the last frame seen, and frames left that are
+/// not judged since it started again.
+static WIDENING: AtomicBool = AtomicBool::new(false);
+static SETTLING: AtomicU32 = AtomicU32::new(0);
 
-/// Frames in a row that make a caller the game camera's.
+/// Frames seen while widening, the one each caller was last called in,
+/// and frames in a row the game camera's caller has not matched.
+static FRAME: AtomicU32 = AtomicU32::new(0);
+static CALLED: [AtomicU32; SITES] = [const { AtomicU32::new(0) }; SITES];
+static MISSED: AtomicU32 = AtomicU32::new(0);
+/// Whether the camera has followed the game camera's caller widened.
+static FOLLOWED: AtomicBool = AtomicBool::new(false);
+
+/// Frames a caller not called for has its last field of view no longer
+/// count: it is another camera's that is not in use now.
+const STALE: u32 = 3;
+
+/// Frames not judged once widening starts again (the screen gone after a
+/// cut scene or loading): those dispatched then were set up before, with
+/// the screen's camera.
+const SETTLE: u32 = 15;
+
+/// Frames in a row that make a caller the game camera's, and while none
+/// is (the first time in play, or after one was rejected): nothing is
+/// widened then, so the sooner the better, and a wrong pick is found out
+/// when it is widened.
 const LEARNT: u32 = 30;
+const FIRST: u32 = 8;
 
 /// What `LARP_VR_FOV` asks for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -125,6 +150,7 @@ pub fn asked(site: usize, fov: f32) -> f32 {
     };
     if let Some(k) = slot(site) {
         GIVEN[k].store(given.to_bits(), Ordering::Relaxed);
+        CALLED[k].store(FRAME.load(Ordering::Relaxed), Ordering::Relaxed);
     }
     given
 }
@@ -136,16 +162,44 @@ pub fn asked(site: usize, fov: f32) -> f32 {
 /// frames in a row becomes the game camera's. Others may give the same
 /// (a reflection drawn at the camera's view), so the pick is checked once
 /// it is widened: if the camera does not follow, it was another's, and the
-/// next is tried. The title's cameras (play, cut scenes) may each set it
-/// from another place: when the one learnt stops matching, the one that
-/// matches now takes over.
+/// next is tried. The title's cameras (on foot, in a vehicle) may each set
+/// it from another place: when the one learnt has not matched for
+/// [`LEARNT`] frames, the one that matches now takes over (not at once: the
+/// frames drawn just after a caller is widened were set up before, and a
+/// cut scene's camera starts a little before the screen shows). Only
+/// callers called in the last few frames count.
+///
+/// Only learnt while widening (`immersive` shown, the camera on the
+/// player): a cut scene's camera, on the screen, would otherwise be learnt
+/// in the game camera's place and play come back unwidened. When widening
+/// starts again, what was rejected is tried anew.
 pub(super) fn seen(fov: f32) {
     if !fov.is_finite() || fov <= 0.0 {
+        return;
+    }
+    let Some(t) = target() else {
+        WIDENING.store(false, Ordering::Relaxed);
+        return;
+    };
+    if !WIDENING.swap(true, Ordering::Relaxed) {
+        // Nothing to judge while none is learnt (nothing was widened).
+        let learnt = GAME.load(Ordering::Relaxed) != 0;
+        SETTLING.store(if learnt { SETTLE } else { 0 }, Ordering::Relaxed);
+        WRONG.store(0, Ordering::Relaxed);
+        for k in 0..SITES {
+            REJECTED[k].store(false, Ordering::Relaxed);
+            RUN[k].store(0, Ordering::Relaxed);
+        }
+    }
+    let frame = FRAME.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if SETTLING.load(Ordering::Relaxed) > 0 {
+        SETTLING.fetch_sub(1, Ordering::Relaxed);
         return;
     }
     let close = |given: f32| (given - fov).abs() <= 1e-3 * fov.max(1.0);
     let mut best: Option<(usize, u32)> = None;
     let game = GAME.load(Ordering::Relaxed);
+    let need = if game == 0 { FIRST } else { LEARNT };
     let mut game_slot = None;
     for k in 0..SITES {
         let site = SITE[k].load(Ordering::Relaxed);
@@ -155,24 +209,32 @@ pub(super) fn seen(fov: f32) {
         if site == game {
             game_slot = Some(k);
         }
-        let run = if close(f32::from_bits(GIVEN[k].load(Ordering::Relaxed))) {
+        let called = frame.wrapping_sub(CALLED[k].load(Ordering::Relaxed)) <= STALE;
+        let run = if called && close(f32::from_bits(GIVEN[k].load(Ordering::Relaxed))) {
             RUN[k].fetch_add(1, Ordering::Relaxed).saturating_add(1)
         } else {
             RUN[k].store(0, Ordering::Relaxed);
             0
         };
-        if run >= LEARNT && best.is_none_or(|(_, r)| run > r) {
+        if run >= need && best.is_none_or(|(_, r)| run > r) {
             best = Some((k, run));
         }
     }
     if let Some(k) = game_slot {
         // Widened, and the camera did not follow: not the game camera's.
-        if let Some(t) = target()
-            && f32::from_bits(GIVEN[k].load(Ordering::Relaxed)) == t
-        {
+        if (f32::from_bits(GIVEN[k].load(Ordering::Relaxed)) - t).abs() <= 1e-3 * t {
             if close(t) {
                 WRONG.store(0, Ordering::Relaxed);
-            } else if WRONG.fetch_add(1, Ordering::Relaxed) + 1 >= 10 {
+                FOLLOWED.store(true, Ordering::Relaxed);
+                // The camera follows: a caller rejected before may be the
+                // game camera's in another of its cameras, so it can be
+                // learnt again.
+                for r in &REJECTED {
+                    r.store(false, Ordering::Relaxed);
+                }
+            } else if WRONG.fetch_add(1, Ordering::Relaxed) + 1
+                >= if FOLLOWED.load(Ordering::Relaxed) { LEARNT } else { 10 }
+            {
                 REJECTED[k].store(true, Ordering::Relaxed);
                 RUN[k].store(0, Ordering::Relaxed);
                 WRONG.store(0, Ordering::Relaxed);
@@ -182,6 +244,10 @@ pub(super) fn seen(fov: f32) {
             }
         }
         if RUN[k].load(Ordering::Relaxed) > 0 {
+            MISSED.store(0, Ordering::Relaxed);
+            return;
+        }
+        if MISSED.fetch_add(1, Ordering::Relaxed) + 1 < LEARNT {
             return;
         }
     }
@@ -189,6 +255,8 @@ pub(super) fn seen(fov: f32) {
         let site = SITE[k].load(Ordering::Relaxed);
         if site != game {
             WRONG.store(0, Ordering::Relaxed);
+            MISSED.store(0, Ordering::Relaxed);
+            FOLLOWED.store(false, Ordering::Relaxed);
             GAME.store(site, Ordering::Relaxed);
             tell(site, fov, "the game camera's");
         }
