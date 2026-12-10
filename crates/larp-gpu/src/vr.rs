@@ -1547,6 +1547,8 @@ fn run(
     // when it was last put in front of it.
     let mut anchor: Option<xr::Posef> = None;
     let mut off_player = OffPlayer::default();
+    // Whether `immersive` has been recentred at its first view yet.
+    let mut first_recentred = false;
     loop {
         while let Some(event) = instance
             .poll_event(&mut events)
@@ -1666,16 +1668,23 @@ fn run(
         // Cut scenes, scripted cameras and loading (the title's camera off
         // the player): the screen, as for menus. Told by the title's camera
         // directors; else by whether the title asks for the head's turn.
-        let on_player = off_player.update(
-            immersive,
-            match CAMERA_ON_PLAYER.get() {
-                Some(on) => Some(on()),
-                None if settings.head_look && head::asks_made() > 0 => {
-                    deep.as_ref().and_then(|p| p.frame).map(|f| f.head_live)
-                }
-                None => Some(true),
-            },
-        );
+        let live = match CAMERA_ON_PLAYER.get() {
+            Some(on) => Some(on()),
+            None if settings.head_look && head::asks_made() > 0 => {
+                deep.as_ref().and_then(|p| p.frame).map(|f| f.head_live)
+            }
+            None => Some(true),
+        };
+        let on_player = off_player.update(immersive, live);
+        // The first time `immersive` shows play (the title's camera on the
+        // player, its depth there, the head tracked): recentred there, at
+        // the next headset frame, so play starts ahead of where you sit.
+        if !first_recentred && immersive && on_player.on && live == Some(true) && deep.is_some() && head_now.is_some() {
+            first_recentred = true;
+            recenter();
+            tracing::info!("VR: recentred at the first immersive view");
+            println!("vr             recentred at the first view of play (F11 recentres again)");
+        }
         if on_player.back {
             if let Some(Some(v)) = immersive_view.as_mut() {
                 v.forget();
