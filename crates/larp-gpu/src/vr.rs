@@ -164,6 +164,13 @@ pub fn take_head_look(block: usize) -> Option<(f32, f32)> {
     head::take_look(block)
 }
 
+/// Whether the head pitches the title's camera now (`immersive` shown,
+/// head look on): the pads' right stick then leaves the camera's pitch to
+/// it (`larp-hle` `gameinput`).
+pub fn head_pitches() -> bool {
+    head_look_asked() && immersive_shown()
+}
+
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// The mode now: `immersive` (else `screen`). From `LARP_VR_MODE`, switched
 /// by Ctrl+F11.
