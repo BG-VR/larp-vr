@@ -195,8 +195,8 @@ pub fn take_head_look(block: usize) -> Option<(f32, f32)> {
 }
 
 /// Whether the head pitches the title's camera now (`immersive` shown,
-/// head look on): the pads' right stick then leaves the camera's pitch to
-/// it (`larp-hle` `gameinput`).
+/// head look on): the right stick's pitch is then left out of the title's
+/// look (`larp-hle` `mousehook`).
 pub fn head_pitches() -> bool {
     head_look_asked() && immersive_shown()
 }
