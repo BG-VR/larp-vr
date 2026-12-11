@@ -2,10 +2,6 @@
 //! merged into the pad there, if one is, else the pad there. The title's
 //! rumble on that slot goes to them too.
 //!
-//! While the head pitches the camera (`immersive`, head look on), every
-//! pad's right stick turns it only left and right: its up and down is
-//! left out, so the stick does not tilt the view away from the head.
-//!
 //! Slot 0 stays connected all along while the controllers are wanted, at
 //! rest while they give no reading: readings stop whenever the headset
 //! loop stalls a moment (loading) or the session isn't focused, and a pad
@@ -16,34 +12,26 @@
 use super::{PadState, Rumbler, Source};
 use larp_gpu::vr::pad;
 
-/// `host`, with the controllers in slot 0 while VR wants them, and the
-/// right stick's pitch left out while the head pitches the camera.
+/// `host`, with the controllers in slot 0 while VR wants them.
 pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
-    if !larp_gpu::vr::enabled() {
+    if !pad::wanted() {
         return host;
     }
-    let controllers = pad::wanted();
-    if controllers {
-        tracing::info!("host pads: the VR controllers are pad slot 0, connected all along");
-    }
-    Box::new(Controllers { host, controllers })
+    tracing::info!("host pads: the VR controllers are pad slot 0, connected all along");
+    Box::new(Controllers { host })
 }
 
 struct Controllers {
     host: Box<dyn Source>,
-    /// The headset's controllers are slot 0.
-    controllers: bool,
 }
 
 impl Source for Controllers {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
         let host = self.host.pad(slot);
-        let state = if slot == 0 && self.controllers {
-            Some(at_slot_0(host, pad::pad().as_ref()))
-        } else {
-            host
-        };
-        state.map(|s| if larp_gpu::vr::head_pitches() { no_pitch(s) } else { s })
+        if slot != 0 {
+            return host;
+        }
+        Some(at_slot_0(host, pad::pad().as_ref()))
     }
 
     fn keys(&mut self) -> Vec<super::KeyState> {
@@ -52,10 +40,9 @@ impl Source for Controllers {
 
     fn rumbler(&self) -> Rumbler {
         let mut host = self.host.rumbler();
-        let controllers = self.controllers;
         Box::new(move |slot, low, high| {
             host(slot, low, high);
-            if slot == 0 && controllers {
+            if slot == 0 {
                 pad::rumble(low, high);
             }
         })
@@ -69,11 +56,6 @@ fn at_slot_0(host: Option<PadState>, vr: Option<&pad::Pad>) -> PadState {
         Some(vr) => merged(host, vr),
         None => host,
     }
-}
-
-/// The pad with its right stick turning only left and right.
-fn no_pitch(state: PadState) -> PadState {
-    PadState { right_y: 0.0, ..state }
 }
 
 /// Both pads at once: a button either presses, the trigger pulled further,
@@ -126,18 +108,6 @@ mod tests {
         assert_eq!(m.left_trigger, 0.9);
         assert_eq!((m.left_x, m.left_y), (0.5, 0.0));
         assert_eq!((m.right_x, m.right_y), (0.0, -1.0));
-    }
-
-    #[test]
-    fn the_right_stick_keeps_only_its_turn() {
-        let pad = PadState {
-            left_y: 0.7,
-            right_x: 0.5,
-            right_y: -0.9,
-            ..PadState::default()
-        };
-        let p = no_pitch(pad);
-        assert_eq!((p.left_y, p.right_x, p.right_y), (0.7, 0.5, 0.0));
     }
 
     #[test]

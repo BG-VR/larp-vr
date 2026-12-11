@@ -205,6 +205,16 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
+    // While the head pitches the camera (`immersive`), the title's own
+    // pitch from the right stick is left out: the stick only turns. (The
+    // stick itself is left alone: the weapon wheel and menus read it.)
+    if larp_gpu::vr::head_pitches() {
+        let _ = std::panic::catch_unwind(|| {
+            // SAFETY: `block` is the live `LookInputBlock` whose callee just
+            // filled `+0x00..+0x38`; `+0x04` is its pitch delta.
+            unsafe { (block as *mut u8).add(4).cast::<f32>().write_unaligned(0.0) };
+        });
+    }
     // The headset's turn (`LARP_VR_MODE=immersive`), one to one.
     if let Some((dh, dp)) = larp_gpu::vr::take_head_look(block as usize) {
         let _ = std::panic::catch_unwind(|| {
