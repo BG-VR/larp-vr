@@ -129,7 +129,7 @@ pub(super) fn set_eyes(eyes: [[f32; 3]; 2]) {
 
 /// Whether the title draws the eyes in turn now.
 pub(super) fn alternating() -> bool {
-    super::settings().stereo != super::Stereo::Depth && super::settings().three_d && super::immersive_shown()
+    super::settings().stereo.in_turn() && super::settings().three_d && super::immersive_shown()
 }
 
 /// The eyes in pairs (`LARP_VR_STEREO=pairs`): the game's clocks are held
@@ -217,7 +217,7 @@ fn moving() -> bool {
 pub fn wanted() -> bool {
     super::enabled()
         && (super::settings().six_dof == SixDof::Camera
-            || (super::settings().stereo != super::Stereo::Depth && super::settings().three_d))
+            || (super::settings().stereo.in_turn() && super::settings().three_d))
 }
 
 /// The eye for a camera given now: the other one than last time, unless the
