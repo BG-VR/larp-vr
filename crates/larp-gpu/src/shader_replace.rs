@@ -44,7 +44,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
@@ -194,7 +194,7 @@ static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 /// and why the folder was not read, and what it holds ([`READ_IDENTITY`]).
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    hash.update(&[u8::from(switched_off())]);
+    hash.update(&[u8::from(switched_off()), u8::from(depth_of_field_taken_out())]);
     // The hashes `read` leaves to the translated game shaders.
     let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
     let mut native: Vec<&str> = native.split_ascii_whitespace().collect();
@@ -230,7 +230,7 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152", "intel", "intel/heap-2097152"] {
+    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152", "intel", "intel/heap-2097152", "vr", "vr/heap-2097152"] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -346,12 +346,44 @@ pub fn open() -> Result<(), String> {
             folder().and_then(|dir| {
                 // Before the files load: an edit while reading changes this, so it fails closed.
                 let _ = READ_IDENTITY.set(folder_identity(&dir));
-                read(&dir).map(compact)
+                read(&dir).map(|mut files| {
+                    if crate::vr::depth_of_field_off() {
+                        read_vr(&dir, &mut files);
+                    }
+                    compact(files)
+                })
             })
         })
         .as_ref()
         .map(|_| ())
         .map_err(Clone::clone)
+}
+
+/// Whether the depth of field's composite is replaced by its VR one
+/// ([`read_vr`]): the passes `crate::dof::removed` names are then not run.
+static DEPTH_OF_FIELD_OUT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn depth_of_field_taken_out() -> bool {
+    DEPTH_OF_FIELD_OUT.load(Relaxed)
+}
+
+/// In VR with its depth of field taken out (`crate::vr::depth_of_field_off`):
+/// the files of the folder's `vr` subfolder (`shaders/replace-vr`, compiled
+/// there by the build, with its own `heap-2097152`) over the folder's own.
+/// Without its composite the effect stays, every pass of it run.
+fn read_vr(dir: &Path, files: &mut HashMap<(String, &'static str), File>) {
+    let at = dir.join("vr");
+    match read(&at) {
+        Ok(vr) => files.extend(vr),
+        Err(why) => tracing::warn!("vr: {why}"),
+    }
+    let out = files.contains_key(&(crate::dof::COMPOSITE.to_owned(), "compute"));
+    DEPTH_OF_FIELD_OUT.store(out, Relaxed);
+    if out {
+        tracing::info!("vr: depth of field taken out (its composite writes the sharp picture)");
+    } else {
+        tracing::warn!(folder = %at.display(), "vr: depth of field kept: its composite's replacement is not there");
+    }
 }
 
 /// `LARP_SHADER_REPLACE=0` (or `off`): no replacement is read and every
