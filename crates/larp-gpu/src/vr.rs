@@ -286,10 +286,22 @@ pub(crate) enum Stereo {
     Alternate,
     /// Both from each frame and its depth (`depth`, the default).
     Depth,
+    /// One picture for both eyes (`mono`): drawn once a headset frame from
+    /// the middle of the head, over both eyes' fields of view, with no 3D.
+    /// About half the drawing of `depth`, for slower cards. The screen is
+    /// flat too.
+    Mono,
     /// The title draws them in turn, the world held still for the right
     /// eye's frame so the two show the same moment, and both are shown
     /// together once the right's is there (`pairs`, experimental).
     Pairs,
+}
+
+impl Stereo {
+    /// Whether the title draws the eyes in turn (its camera moved to each).
+    pub(crate) fn in_turn(self) -> bool {
+        matches!(self, Stereo::Hybrid | Stereo::Alternate | Stereo::Pairs)
+    }
 }
 
 /// The settings, from the environment.
@@ -435,6 +447,7 @@ fn settings() -> &'static Settings {
                 Ok("hybrid") => Stereo::Hybrid,
                 Ok("alternate") => Stereo::Alternate,
                 Ok("pairs" | "pair") => Stereo::Pairs,
+                Ok("mono") => Stereo::Mono,
                 _ => Stereo::Depth,
             },
             fill: switch("LARP_VR_FILL", true),
@@ -1804,6 +1817,20 @@ fn run(
                         (views[0].fov.angle_up, views[0].fov.angle_down),
                         (views[1].fov.angle_up, views[1].fov.angle_down),
                     ]);
+                    // `mono`: one view for both eyes, from the middle of the
+                    // head over both their fields of view, in the left half
+                    // of the image, as wide as that takes.
+                    let mono = (settings.stereo == Stereo::Mono).then(|| mono_view(views, at.pose));
+                    let mono_width = mono.as_ref().map_or(eye.0, |m| {
+                        let span = |f: &xr::Fovf| f.angle_right.tan() - f.angle_left.tan();
+                        let wider = span(&m.fov) / span(&views[0].fov).max(1e-3);
+                        ((eye.0 as f32 * wider).round() as u32).clamp(1, eye.0 * 2)
+                    });
+                    let mono_views = mono.map(|m| [m]);
+                    let eye_views: &[xr::View] = match &mono_views {
+                        Some(m) => m,
+                        None => views,
+                    };
                     sixdof::set_eyes([0, 1].map(|i| {
                         let (e, c) = (views[i].pose.position, at.pose.position);
                         [e.x - c.x, e.y - c.y, e.z - c.z]
@@ -1846,6 +1873,7 @@ fn run(
                             ]
                         }
                         Some([l, r]) => vec![(l, vec![(0, false)], 0), (r, vec![(1, false)], 1)],
+                        None if mono_views.is_some() => vec![(picture.clone(), vec![(0, false)], 0)],
                         None => vec![(picture.clone(), vec![(0, false), (1, false)], 0)],
                     };
                     // The interface panel is drawn from the newest picture
@@ -1968,14 +1996,14 @@ fn run(
                             .iter()
                             .filter_map(|&(e, overlay)| {
                                 let mut made = immersive_eyes(
-                                    &views[e..e + 1],
+                                    &eye_views[e..e + 1],
                                     source,
                                     at.pose.position,
                                     reference,
                                     settings.six_dof_limit,
                                     frame.applied,
                                     settings.depth,
-                                    eye,
+                                    (mono_width, eye.1),
                                 )
                                 .pop()?;
                                 made.rect[0] = e as u32 * eye.0;
@@ -2069,28 +2097,30 @@ fn run(
                         hud_drawn = serial;
                         hud_ready = true;
                     }
-                    let sub = |x: u32| {
+                    let sub = |x: u32, width: u32| {
                         xr::SwapchainSubImage::new()
                             .swapchain(&chain.swapchain)
                             .image_array_index(0)
                             .image_rect(xr::Rect2Di {
                                 offset: xr::Offset2Di { x: x as i32, y: 0 },
                                 extent: xr::Extent2Di {
-                                    width: eye.0 as i32,
+                                    width: width as i32,
                                     height: eye.1 as i32,
                                 },
                             })
                     };
-                    let layer_views = [
+                    // `mono`: both eyes are given the one view, which the
+                    // runtime shows each of them as it is.
+                    let shown_views = match &mono_views {
+                        Some([m]) => [(m, 0, mono_width), (m, 0, mono_width)],
+                        None => [(&views[0], 0, eye.0), (&views[1], eye.0, eye.0)],
+                    };
+                    let layer_views = shown_views.map(|(v, x, width)| {
                         xr::CompositionLayerProjectionView::new()
-                            .pose(views[0].pose)
-                            .fov(views[0].fov)
-                            .sub_image(sub(0)),
-                        xr::CompositionLayerProjectionView::new()
-                            .pose(views[1].pose)
-                            .fov(views[1].fov)
-                            .sub_image(sub(eye.0)),
-                    ];
+                            .pose(v.pose)
+                            .fov(v.fov)
+                            .sub_image(sub(x, width))
+                    });
                     let layer = xr::CompositionLayerProjection::new()
                         .space(&local)
                         .views(&layer_views);
@@ -2169,7 +2199,10 @@ fn run(
         // A new picture: drawn into the swapchain.
         let picture = held(&PUBLISHED).clone();
         if let Some(picture) = picture.filter(|p| p.serial != drawn) {
-            let stereo = settings.three_d && picture.depth.is_some() && picture.frame.is_some();
+            let stereo = settings.three_d
+                && settings.stereo != Stereo::Mono
+                && picture.depth.is_some()
+                && picture.frame.is_some();
             if immersive && !stereo {
                 static SAID: AtomicBool = AtomicBool::new(false);
                 said_once(&SAID, || {
@@ -2571,6 +2604,30 @@ fn in_camera(
         head::rotate(back, offset).map(|c| c * scale),
         head::rotate(back, head::forward(pose.orientation)),
     )
+}
+
+/// `mono`'s one view: from the middle of the head (`head`, between the
+/// eyes), looking as it does, over both eyes' fields of view (`views`),
+/// each turned as its eye is from the head.
+fn mono_view(views: &[xr::View], head: xr::Posef) -> xr::View {
+    let back = head::conj(head.orientation);
+    let mut fov = xr::Fovf {
+        angle_left: 0.0,
+        angle_right: 0.0,
+        angle_up: 0.0,
+        angle_down: 0.0,
+    };
+    let limit = 80f32.to_radians();
+    for v in views {
+        let (turn, tilt) = head::heading_pitch(head::mul(back, v.pose.orientation));
+        // A heading is counter-clockwise (to the left); left angles are
+        // negative.
+        fov.angle_left = fov.angle_left.min((v.fov.angle_left - turn).max(-limit));
+        fov.angle_right = fov.angle_right.max((v.fov.angle_right - turn).min(limit));
+        fov.angle_up = fov.angle_up.max((v.fov.angle_up + tilt).min(limit));
+        fov.angle_down = fov.angle_down.min((v.fov.angle_down + tilt).max(-limit));
+    }
+    xr::View { pose: head, fov }
 }
 
 fn immersive_eyes(
