@@ -104,6 +104,37 @@ static TITLE_PITCH: AtomicU32 = AtomicU32::new(0x7fc0_0000);
 /// radians), and when.
 static TITLE_TURN: Mutex<Option<(f32, Instant)>> = Mutex::new(None);
 
+/// The room's forward (the recentred head's heading, radians, f32 bits;
+/// NaN: none yet), and a turn to hand the title once, with the head's next
+/// (radians, f32 bits).
+static FORWARD: AtomicU32 = AtomicU32::new(0x7fc0_0000);
+/// In a vehicle: the title's camera pitch against the seat at its last
+/// upscaler dispatch (radians, f32 bits; NaN: not seated).
+static PITCH_IN_SEAT: AtomicU32 = AtomicU32::new(0x7fc0_0000);
+
+/// At each upscaler dispatch: the camera's pitch against the seat, if in a
+/// vehicle.
+pub(crate) fn set_pitch_in_seat(pitch: Option<f32>) {
+    PITCH_IN_SEAT.store(pitch.unwrap_or(f32::NAN).to_bits(), Ordering::Relaxed);
+}
+static ONCE: AtomicU32 = AtomicU32::new(0);
+
+/// At each headset frame: the room's forward, if recentred.
+pub(crate) fn set_forward(heading: Option<f32>) {
+    FORWARD.store(heading.unwrap_or(f32::NAN).to_bits(), Ordering::Relaxed);
+}
+
+/// The room's forward heading, if recentred.
+pub(crate) fn forward_heading() -> Option<f32> {
+    Some(f32::from_bits(FORWARD.load(Ordering::Relaxed))).filter(|h| h.is_finite())
+}
+
+/// Turn the title's camera by `heading` (radians, as [`take_look`]'s) once,
+/// with the head's next turn.
+pub(crate) fn turn_once(heading: f32) {
+    ONCE.store(heading.to_bits(), Ordering::Relaxed);
+}
+
 /// The title stops asking for a while (menus, the map, cut scenes): what
 /// the head did meanwhile is not handed over afterwards.
 const LIVE: Duration = Duration::from_millis(150);
@@ -214,18 +245,22 @@ pub(crate) fn take_look(block: usize) -> Option<(f32, f32)> {
     let mut pitch = look.pitch - look.given_pitch;
     look.given_heading = look.heading;
     look.given_pitch = look.pitch;
-    // The slow pull towards the head's pitch, past a few degrees apart. Not
-    // in a vehicle: its camera pitches with it (a plane climbing), the head
-    // with the seat, and the title's pitch against the horizon is not what
-    // the head's is to match.
-    let title = f32::from_bits(TITLE_PITCH.load(Ordering::Relaxed));
-    if title.is_finite() && !super::motion::in_vehicle() {
+    // The slow pull towards the head's pitch, past a few degrees apart. In a
+    // vehicle the head turns with the seat (a plane climbing pitches its
+    // camera): the camera's pitch against the seat, else none.
+    let title = if super::motion::in_vehicle() {
+        f32::from_bits(PITCH_IN_SEAT.load(Ordering::Relaxed))
+    } else {
+        f32::from_bits(TITLE_PITCH.load(Ordering::Relaxed))
+    };
+    if title.is_finite() {
         let apart = look.pitch - f64::from(title);
         if apart.abs() > 3f64.to_radians() {
             pitch += apart * 0.05;
         }
     }
-    let turn = (heading as f32, pitch as f32);
+    let once = f32::from_bits(ONCE.swap(0, Ordering::Relaxed));
+    let turn = (heading as f32 + if once.is_finite() { once } else { 0.0 }, pitch as f32);
     look.latch = (block, Some(now), turn.0, turn.1);
     asked(&mut look, turn.0);
 
@@ -290,6 +325,18 @@ pub(crate) fn level(head: xr::Posef, placed: bool) -> xr::Posef {
 }
 
 /// `a` then `b`: the turn `b` made in `a`'s frame.
+/// How far the title's camera (`axes`: right, up and back in its world,
+/// Z up) leans to its right side up, in radians: 0 with its right level.
+pub(crate) fn lean(axes: &[[f32; 3]; 3]) -> f32 {
+    axes[0][2].atan2(axes[1][2])
+}
+
+/// `q` leaned by `lean` about its own forward (right side up for more).
+pub(crate) fn leaned(q: xr::Quaternionf, lean: f32) -> xr::Quaternionf {
+    let (s, c) = ((lean * 0.5).sin(), (lean * 0.5).cos());
+    mul(q, xr::Quaternionf { x: 0.0, y: 0.0, z: s, w: c })
+}
+
 pub(crate) fn mul(a: xr::Quaternionf, b: xr::Quaternionf) -> xr::Quaternionf {
     xr::Quaternionf {
         w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
@@ -364,6 +411,17 @@ pub(crate) fn moved(pose: xr::Posef, by: [f32; 3]) -> xr::Posef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lean_is_measured_as_made() {
+        // Leaned 0.2 rad right side up, pitched 0.3 and turned 1.0 in the
+        // room; the same axes in the title's world (x, -z, y of the room's).
+        let title = |v: [f32; 3]| [v[0], -v[2], v[1]];
+        let axes = |q| [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|v| title(rotate(q, v)));
+        let leaning = lean(&axes(leaned(from_heading_pitch(1.0, 0.3), 0.2)));
+        assert!((leaning - 0.2).abs() < 1e-4, "{leaning}");
+        assert!(lean(&axes(from_heading_pitch(1.0, 0.3))).abs() < 1e-5);
+    }
 
     #[test]
     fn heading_and_pitch_round_trip_and_roll_is_dropped() {

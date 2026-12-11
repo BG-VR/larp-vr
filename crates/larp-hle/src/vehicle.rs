@@ -167,6 +167,15 @@ thread_local! {
     static AC_CALLS: RefCell<Vec<(u64, u64, f32, f32)>> = const { RefCell::new(Vec::new()) };
 }
 
+/// The player's axes while seated in a vehicle (its model's right, ahead
+/// and up in the world, Z up), which the seat turns with the vehicle.
+fn seat_axes() -> Option<[[f32; 3]; 3]> {
+    if seat() == Seat::None {
+        return None;
+    }
+    crate::arms::player_frame().map(|(axes, _)| axes)
+}
+
 /// Where the local player sits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Seat {
@@ -217,6 +226,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     if vr {
         larp_gpu::vr::predict_riding_from(|| seat() != Seat::None);
         larp_gpu::vr::camera_on_player_from(camera_on_player);
+        larp_gpu::vr::seat_axes_from(seat_axes);
         if larp_gpu::vr::aim::wanted() {
             crate::aimtarget::start(base);
         }
