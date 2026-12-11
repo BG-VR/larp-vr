@@ -98,6 +98,36 @@ pub fn camera_on_player_from(on: fn() -> bool) {
 }
 static CAMERA_ON_PLAYER: OnceLock<fn() -> bool> = OnceLock::new();
 
+/// Where `immersive` asks for the player's seat while in a vehicle: its
+/// right, ahead and up in the title's world (Z up). The head turns with
+/// the seat: the game camera's pitch and lean are taken against it, and
+/// getting in, the camera is turned so that the vehicle's front is where
+/// you face in the room. From `larp-hle` (`vehicle`).
+pub fn seat_axes_from(axes: fn() -> Option<[[f32; 3]; 3]>) {
+    let _ = SEAT_AXES.set(axes);
+}
+static SEAT_AXES: OnceLock<fn() -> Option<[[f32; 3]; 3]>> = OnceLock::new();
+
+/// The seat's axes now, made unit, while in a vehicle.
+fn seat_axes() -> Option<[[f32; 3]; 3]> {
+    let axes = SEAT_AXES.get().and_then(|f| f()).filter(|_| motion::in_vehicle())?;
+    let unit = |v: [f32; 3]| {
+        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        (n.is_finite() && n > 1e-3).then(|| v.map(|c| c / n))
+    };
+    Some([unit(axes[0])?, unit(axes[1])?, unit(axes[2])?])
+}
+
+/// The game camera (`camera`: right, up and back) against the seat
+/// (`seat`: right, ahead and up): its pitch (up) and lean (right side up),
+/// radians.
+fn in_seat(seat: &[[f32; 3]; 3], camera: &[[f32; 3]; 3]) -> (f32, f32) {
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let local = |v: [f32; 3]| [dot(v, seat[0]), dot(v, seat[1]), dot(v, seat[2])];
+    let axes = camera.map(local);
+    ((-axes[2][2]).clamp(-1.0, 1.0).asin(), head::lean(&axes))
+}
+
 /// Where `immersive` asks whether the title shows an interface over the
 /// whole picture that its coverage may not tell (one that leaves much of
 /// the scene showing through): all of the interface goes to its panel
@@ -652,6 +682,9 @@ pub(crate) struct Frame {
     /// in the title's world, if its camera is read on this build.
     title_pitch: Option<f32>,
     axes: Option<[[f32; 3]; 3]>,
+    /// In a vehicle: the camera's pitch and lean against the seat
+    /// ([`in_seat`]).
+    seated: Option<(f32, f32)>,
     /// The room offset the title's camera was moved by for this frame
     /// (`sixdof`), already in its picture, and the eye it was drawn for
     /// when the title draws them in turn.
@@ -831,6 +864,12 @@ pub(crate) fn dispatched(
         .or_else(head::latest);
     let head_live = head::live();
     let frame_axes = camera.and_then(|c| axes(&c.matrix));
+    let seat = seat_axes();
+    let seated = seat.zip(frame_axes).map(|(s, c)| in_seat(&s, &c));
+    head::set_pitch_in_seat(seated.map(|(pitch, _)| pitch));
+    if settings().head_look && head_live && immersive_shown() {
+        seat_faced(seat.as_ref(), frame_axes.as_ref(), frame_head);
+    }
     let riding = settings().predict != motion::Predict::Off && motion::riding();
     let motion = camera
         .zip(frame_axes)
@@ -864,6 +903,7 @@ pub(crate) fn dispatched(
         // seat: the camera's pitch is the head's it was turned to.
         title_pitch: camera.and(head::title_pitch()).filter(|_| !motion::in_vehicle()),
         axes: frame_axes,
+        seated,
         applied,
         eye,
         motion,
@@ -875,6 +915,45 @@ pub(crate) fn dispatched(
         pending.remove(0);
     }
     pending.push((key, Dispatch { depth: copy, frame }));
+}
+
+/// Getting in a vehicle: once seated a moment, the game camera's heading
+/// from the seat's (`axes`: this frame's camera) is made the head's from
+/// the room's forward (`head`: the head it was turned to), by one turn
+/// handed with the head's next ([`head::turn_once`]): the vehicle's front
+/// is then ahead of where you sit, whichever way the camera was before.
+fn seat_faced(seat: Option<&[[f32; 3]; 3]>, axes: Option<&[[f32; 3]; 3]>, head: Option<head::Head>) {
+    /// How long seated before the turn: the getting-in is done by then.
+    const SETTLED: Duration = Duration::from_millis(800);
+    static SEATED: Mutex<(Option<std::time::Instant>, bool)> = Mutex::new((None, false));
+    let mut seated = SEATED.lock().unwrap_or_else(|e| e.into_inner());
+    let seat = seat.map(|s| s[1]).filter(|a| a[0].hypot(a[1]) > 1e-3).map(|a| a[1].atan2(a[0]));
+    let Some(seat) = seat else {
+        *seated = (None, false);
+        return;
+    };
+    let since = *seated.0.get_or_insert_with(std::time::Instant::now);
+    if seated.1 || since.elapsed() < SETTLED {
+        return;
+    }
+    let (Some(axes), Some(head), Some(forward)) = (axes, head, head::forward_heading()) else {
+        return;
+    };
+    let Some(camera) = motion::heading(axes) else {
+        return;
+    };
+    seated.1 = true;
+    let wrap = |a: f32| (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+    let looking = wrap(camera - seat);
+    let wanted = wrap(head::heading_pitch(head.pose.orientation).0 - forward);
+    let turn = wrap(wanted - looking);
+    head::turn_once(turn);
+    tracing::info!(
+        looking = looking.to_degrees(),
+        wanted = wanted.to_degrees(),
+        turn = turn.to_degrees(),
+        "VR: seated: the camera turned so the vehicle's front is ahead"
+    );
 }
 
 /// The camera matrix's right, up and back, made unit and square to each
@@ -1660,6 +1739,7 @@ fn run(
             });
         }
         sixdof::set_anchor(anchor.map(|a| [a.position.x, a.position.y, a.position.z]));
+        head::set_forward(anchor.map(|a| head::heading_pitch(a.orientation).0));
         // Immersive, with depth: each eye drawn at its own pose and field of
         // view, at every headset frame.
         let deep = held(&PUBLISHED)
@@ -1843,14 +1923,23 @@ fn run(
                         // Where the frame's camera looked, in the room: the
                         // head it was turned to (its pitch as the title has
                         // it), else the head now (the picture fixed to the
-                        // head).
+                        // head). In a vehicle the head turns with the seat:
+                        // the camera's pitch and lean against it, which the
+                        // head's only follows (its pitch apart by the
+                        // camera's own, a turn by a lean), else the eyes see
+                        // the picture tilt as the head turns.
                         let source = match tagged {
                             Some(tag) => {
                                 let (heading, pitch) = head::heading_pitch(tag.pose.orientation);
-                                head::from_heading_pitch(
-                                    heading,
-                                    frame.title_pitch.unwrap_or(pitch),
-                                )
+                                match frame.seated {
+                                    Some((pitch, lean)) => {
+                                        head::leaned(head::from_heading_pitch(heading, pitch), lean)
+                                    }
+                                    None => head::from_heading_pitch(
+                                        heading,
+                                        frame.title_pitch.unwrap_or(pitch),
+                                    ),
+                                }
                             }
                             None => at.pose.orientation,
                         };
