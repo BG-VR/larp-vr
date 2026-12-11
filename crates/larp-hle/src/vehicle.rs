@@ -170,6 +170,15 @@ thread_local! {
     static AC_CALLS: RefCell<Vec<(u64, u64, f32, f32)>> = const { RefCell::new(Vec::new()) };
 }
 
+/// The player's axes while seated in a vehicle (its model's right, ahead
+/// and up in the world, Z up), which the seat turns with the vehicle.
+fn seat_axes() -> Option<[[f32; 3]; 3]> {
+    if seat() == Seat::None {
+        return None;
+    }
+    crate::arms::player_frame().map(|(axes, _)| axes)
+}
+
 /// Where the local player sits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Seat {
@@ -209,6 +218,8 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
     let weapon_read = mouse::weapon_read_wanted();
     let flight_keys = mouse::flight_keys_wanted();
+    // VR's camera-motion prediction is off in a vehicle: the seat is read.
+    let vr = larp_gpu::vr::enabled();
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
         if driving || hook_auto_center || weapon_read || flight_keys {
             tracing::warn!(
@@ -222,6 +233,14 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     BASE.store(base, Ordering::Release);
     BUILD_OK.store(true, Ordering::Release);
     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
+    if vr {
+        larp_gpu::vr::predict_riding_from(|| seat() != Seat::None);
+        larp_gpu::vr::camera_on_player_from(camera_on_player);
+        larp_gpu::vr::seat_axes_from(seat_axes);
+        if larp_gpu::vr::aim::wanted() {
+            crate::aimtarget::start(base);
+        }
+    }
     if driving {
         tracing::info!(
             "vehicle controls: keyboard driving on (W / S are gas / brake at the wheel)"
@@ -452,6 +471,28 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
             (false, "gameplay")
         }
     }
+}
+
+/// Whether the title's camera is its gameplay one, on the local player: in
+/// play, and no other camera director (cut scene, script, cinematic)
+/// rendering. VR `immersive` shows the screen otherwise.
+pub(crate) fn camera_on_player() -> bool {
+    static LAST: AtomicU8 = AtomicU8::new(0);
+    let base = BASE.load(Ordering::Acquire);
+    let (on, director) = if base == 0 {
+        (true, "unknown")
+    } else if !in_play(base) {
+        (false, "out_of_play")
+    } else {
+        // SAFETY: `BASE` is set only for build 1.0.2.1; all director globals lie in `.data`.
+        let (other, director) = unsafe { cinematic_camera_active_in(base) };
+        (!other, director)
+    };
+    let code = 1 + u8::from(on);
+    if LAST.swap(code, Ordering::Relaxed) != code {
+        tracing::info!(on, director, "VR: the game's camera director changed");
+    }
+    on
 }
 
 /// Returns `true` when the title's Cinematic Camera (or another non-gameplay camera
@@ -703,6 +744,69 @@ pub fn equipped_weapon_hash() -> Option<u32> {
     }
     // SAFETY: `BASE` is set only for build 1.0.2.1 and `in_play` verified active gameplay.
     unsafe { equipped_weapon_hash_in(base) }
+}
+
+/// The local player's entity, while in play (with VR or a vehicle control
+/// on).
+pub fn local_player() -> Option<usize> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: a `.data` global of the image.
+    let player = unsafe { ((base + LOCAL_PLAYER) as *const u64).read_unaligned() };
+    ptr_ok(player).then_some(player as usize)
+}
+
+/// In play: the local player's ECS components, by id (the address of one,
+/// if the player has it).
+pub(crate) fn player_components_in_play() -> Option<impl Fn(usize) -> Option<u64>> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: the image's local player, pointer-checked.
+    let handle = unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return None;
+        }
+        ((player + 0x9c) as *const u32).read_unaligned()
+    };
+    // SAFETY: as in `ped_comp`.
+    Some(move |comp| unsafe { ped_comp(base, handle, comp) })
+}
+
+/// Copies up to `len` bytes at `at` onto `out`, page by page, stopping at
+/// the first page that can't be read: the count copied.
+pub(crate) fn copy_out(at: u64, len: usize, out: &mut Vec<u8>) -> usize {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut done = 0usize;
+    while done < len {
+        let from = at + done as u64;
+        let chunk = (0x1000 - (from as usize & 0xfff)).min(len - done);
+        let start = out.len();
+        out.resize(start + chunk, 0);
+        let mut got = 0usize;
+        // SAFETY: a copy from this process's own memory into `out`, which
+        // has room; an unreadable page fails the call instead of faulting.
+        let ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                from as *const core::ffi::c_void,
+                out[start..].as_mut_ptr().cast(),
+                chunk,
+                &mut got,
+            )
+        };
+        if ok == 0 || got != chunk {
+            out.truncate(start);
+            break;
+        }
+        done += chunk;
+    }
+    done
 }
 
 /// Returns `Some(true)` when the local player is unarmed (`WEAPON_UNARMED`),

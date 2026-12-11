@@ -18,6 +18,7 @@ Copy the `.bat` files from this folder into the root of your `Larp\` folder, the
 |---|---|---|---|---|
 | `3-Play-SeriesS-KBM.bat` / `3-Play-SeriesX-KBM.bat` | Series S / X | `LARP_CONTROLS=mnk` | PC key caps (`LARP_PROMPTS=keys`) | Direct 1:1 mouse (`LARP_MOUSE_CAMERA=direct`), `LARP_KEYBOARD_DRIVING=1`, `LARP_VEHICLE_AUTO_CENTER=0`, uses `controls.ini` |
 | `4-Play-SeriesS-Gamepad-Xbox.bat` / `4-Play-SeriesX-Gamepad-Xbox.bat` | Series S / X | `LARP_CONTROLS=pad` | Xbox (`A/B/X/Y`, `LARP_PROMPTS=xbox`) | Pure gamepad mode, mouse cursor stays free |
+| `6-Play-SeriesX-VR.bat` | Series X | `LARP_CONTROLS=pad` | Xbox (`LARP_PROMPTS=xbox`) | VR head-tracked full view (`LARP_VR=1`, see [`../vr.md`](../vr.md); 3D with an upscaler on, `LARP_VR_MODE=screen` for a virtual screen); needs `bin\openxr_loader.dll` and the headset runtime started first; `F11` recentres |
 | `5-Play-SeriesS-Gamepad-PS.bat` / `5-Play-SeriesX-Gamepad-PS.bat` | Series S / X | `LARP_CONTROLS=pad` | PlayStation (`LARP_PROMPTS=playstation`) | Native DualSense / DualShock 4 over USB & Bluetooth (no DS4Windows needed) + `LARP_DS_TRIGGERS=1` adaptive triggers |
 
 ## Optional: External MFG Unlocker (RTX 20/30)

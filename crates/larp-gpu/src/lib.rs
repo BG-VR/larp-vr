@@ -52,7 +52,7 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
-/// The programs of the title's depth of field, listed; nothing acts on them yet.
+/// The programs of the title's depth of field, and its removal in VR.
 pub mod dof;
 pub mod mfg;
 pub mod slfg;
@@ -138,6 +138,7 @@ mod stall;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
+pub mod vr;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
